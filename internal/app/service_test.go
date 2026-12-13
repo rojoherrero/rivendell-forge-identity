@@ -261,7 +261,10 @@ type testHarness struct {
 	ident     *app.IdentityService
 }
 
-type uowAdapter struct{ s *memStore }
+type uowAdapter struct {
+	s   *memStore
+	pub *fakePublisher
+}
 
 func (u uowAdapter) WithinTx(ctx context.Context, fn func(ctx context.Context, repos app.TxRepositories) error) error {
 	u.s.mu.Lock()
@@ -269,23 +272,30 @@ func (u uowAdapter) WithinTx(ctx context.Context, fn func(ctx context.Context, r
 
 	origIDs, origToks := u.s.cloneData()
 	tx := &memTx{identities: origIDs, tokens: origToks}
+	txEvents := &fakePublisher{}
 	err := fn(ctx, app.TxRepositories{
 		Identities:    tx,
 		RefreshTokens: memTxTokens{m: tx},
+		Events:        txEvents,
 	})
 	if err != nil {
 		return err
 	}
 	u.s.identities = tx.identities
 	u.s.tokens = tx.tokens
+	if u.pub != nil {
+		u.pub.created = append(u.pub.created, txEvents.created...)
+		u.pub.rolesUpdated = append(u.pub.rolesUpdated, txEvents.rolesUpdated...)
+		u.pub.deactivated = append(u.pub.deactivated, txEvents.deactivated...)
+	}
 	return nil
 }
 
 func newHarness() *testHarness {
 	store := newMemStore()
-	uow := uowAdapter{s: store}
-	clock := &fakeClock{now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
 	pub := &fakePublisher{}
+	uow := uowAdapter{s: store, pub: pub}
+	clock := &fakeClock{now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
 	issuer := &fakeIssuer{}
 	tokRepo := memTokenRepoFixed{u: uow, s: store}
 	idRepo := memIdentityRepoFixed{u: uow, s: store}
@@ -295,7 +305,7 @@ func newHarness() *testHarness {
 		clock:     clock,
 		publisher: pub,
 		auth:      app.NewAuthService(uow, idRepo, tokRepo, fakeHasher{}, issuer, clock, 7*24*time.Hour),
-		ident:     app.NewIdentityService(uow, idRepo, fakeHasher{}, pub, clock),
+		ident:     app.NewIdentityService(uow, idRepo, fakeHasher{}, clock),
 	}
 }
 
@@ -551,5 +561,56 @@ func TestRBACGuards(t *testing.T) {
 
 	if _, err := h.ident.GetIdentity(ctx, smithCaller, uuid.New()); !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for non-steward getting another identity, got %v", err)
+	}
+}
+
+type failingOutboxPublisher struct{ err error }
+
+func (f failingOutboxPublisher) PublishIdentityCreated(context.Context, domain.IdentityCreatedEvent) error {
+	return f.err
+}
+func (f failingOutboxPublisher) PublishIdentityRolesUpdated(context.Context, domain.IdentityRolesUpdatedEvent) error {
+	return f.err
+}
+func (f failingOutboxPublisher) PublishIdentityDeactivated(context.Context, domain.IdentityDeactivatedEvent) error {
+	return f.err
+}
+
+type failingOutboxUoW struct {
+	s   *memStore
+	err error
+}
+
+func (u failingOutboxUoW) WithinTx(ctx context.Context, fn func(ctx context.Context, repos app.TxRepositories) error) error {
+	u.s.mu.Lock()
+	defer u.s.mu.Unlock()
+
+	origIDs, origToks := u.s.cloneData()
+	tx := &memTx{identities: origIDs, tokens: origToks}
+	if err := fn(ctx, app.TxRepositories{
+		Identities:    tx,
+		RefreshTokens: memTxTokens{m: tx},
+		Events:        failingOutboxPublisher{err: u.err},
+	}); err != nil {
+		return err
+	}
+	u.s.identities = tx.identities
+	u.s.tokens = tx.tokens
+	return nil
+}
+
+func TestTransactionalOutboxRollbackLeavesNoState(t *testing.T) {
+	store := newMemStore()
+	uow := failingOutboxUoW{s: store, err: errors.New("outbox insert failed")}
+	clock := &fakeClock{now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
+	svc := app.NewIdentityService(uow, nil, fakeHasher{}, clock)
+
+	_, err := svc.BootstrapSteward(context.Background(), "elrond@rivendell.elf", "Elrond", "super-secret-pass-123")
+	if err == nil {
+		t.Fatal("expected error when outbox insert fails")
+	}
+	count, _ := store.Count(context.Background())
+	if count != 0 {
+		t.Fatalf("expected transaction rollback to leave 0 identities, got %d", count)
 	}
 }

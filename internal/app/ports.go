@@ -30,6 +30,7 @@ type RefreshTokenRepository interface {
 type TxRepositories struct {
 	Identities    IdentityRepository
 	RefreshTokens RefreshTokenRepository
+	Events        EventPublisher
 }
 
 type UnitOfWork interface {

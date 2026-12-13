@@ -22,7 +22,6 @@ type IdentityService struct {
 	uow        UnitOfWork
 	identities IdentityRepository
 	hasher     PasswordHasher
-	publisher  EventPublisher
 	clock      Clock
 }
 
@@ -30,7 +29,6 @@ func NewIdentityService(
 	uow UnitOfWork,
 	identities IdentityRepository,
 	hasher PasswordHasher,
-	publisher EventPublisher,
 	clock Clock,
 ) *IdentityService {
 	if clock == nil {
@@ -40,7 +38,6 @@ func NewIdentityService(
 		uow:        uow,
 		identities: identities,
 		hasher:     hasher,
-		publisher:  publisher,
 		clock:      clock,
 	}
 }
@@ -95,32 +92,28 @@ func (s *IdentityService) BootstrapSteward(ctx context.Context, rawEmail, rawDis
 		if err := repos.Identities.Create(ctx, identity); err != nil {
 			return fmt.Errorf("create bootstrap steward: %w", err)
 		}
+		evt := domain.IdentityCreatedEvent{
+			Meta: domain.EventMeta{
+				EventID:       uuid.New(),
+				OccurredAt:    now,
+				Producer:      domain.ServiceProducerName,
+				CorrelationID: CorrelationIDFromContext(ctx),
+			},
+			IdentityID:  identity.ID,
+			Email:       identity.Email,
+			DisplayName: identity.DisplayName,
+			Roles:       identity.Roles,
+		}
+		if err := repos.Events.PublishIdentityCreated(ctx, evt); err != nil {
+			return fmt.Errorf("enqueue bootstrap identity created event: %w", err)
+		}
 		created = true
 		return nil
 	})
 	if err != nil {
 		return false, err
 	}
-	if !created {
-		return false, nil
-	}
-
-	evt := domain.IdentityCreatedEvent{
-		Meta: domain.EventMeta{
-			EventID:       uuid.New(),
-			OccurredAt:    s.clock.Now(),
-			Producer:      domain.ServiceProducerName,
-			CorrelationID: CorrelationIDFromContext(ctx),
-		},
-		IdentityID:  identity.ID,
-		Email:       identity.Email,
-		DisplayName: identity.DisplayName,
-		Roles:       identity.Roles,
-	}
-	if err := s.publisher.PublishIdentityCreated(ctx, evt); err != nil {
-		return true, fmt.Errorf("publish bootstrap identity created event: %w", err)
-	}
-	return true, nil
+	return created, nil
 }
 
 func (s *IdentityService) CreateIdentity(ctx context.Context, caller domain.Claims, input CreateIdentityInput) (domain.Identity, error) {
@@ -162,26 +155,28 @@ func (s *IdentityService) CreateIdentity(ctx context.Context, caller domain.Clai
 	}
 
 	err = s.uow.WithinTx(ctx, func(ctx context.Context, repos TxRepositories) error {
-		return repos.Identities.Create(ctx, identity)
+		if err := repos.Identities.Create(ctx, identity); err != nil {
+			return err
+		}
+		evt := domain.IdentityCreatedEvent{
+			Meta: domain.EventMeta{
+				EventID:       uuid.New(),
+				OccurredAt:    now,
+				Producer:      domain.ServiceProducerName,
+				CorrelationID: CorrelationIDFromContext(ctx),
+			},
+			IdentityID:  identity.ID,
+			Email:       identity.Email,
+			DisplayName: identity.DisplayName,
+			Roles:       identity.Roles,
+		}
+		if err := repos.Events.PublishIdentityCreated(ctx, evt); err != nil {
+			return fmt.Errorf("enqueue identity created event (identity_id=%s, event_id=%s): %w", identity.ID, evt.Meta.EventID, err)
+		}
+		return nil
 	})
 	if err != nil {
 		return domain.Identity{}, err
-	}
-
-	evt := domain.IdentityCreatedEvent{
-		Meta: domain.EventMeta{
-			EventID:       uuid.New(),
-			OccurredAt:    s.clock.Now(),
-			Producer:      domain.ServiceProducerName,
-			CorrelationID: CorrelationIDFromContext(ctx),
-		},
-		IdentityID:  identity.ID,
-		Email:       identity.Email,
-		DisplayName: identity.DisplayName,
-		Roles:       identity.Roles,
-	}
-	if err := s.publisher.PublishIdentityCreated(ctx, evt); err != nil {
-		return identity, fmt.Errorf("publish identity created event (identity_id=%s, event_id=%s): %w", identity.ID, evt.Meta.EventID, err)
 	}
 
 	return identity, nil
@@ -204,11 +199,7 @@ func (s *IdentityService) UpdateRoles(ctx context.Context, caller domain.Claims,
 		return domain.Identity{}, err
 	}
 
-	var (
-		updated       domain.Identity
-		previousRoles []domain.Role
-		changed       bool
-	)
+	var updated domain.Identity
 
 	err = s.uow.WithinTx(ctx, func(ctx context.Context, repos TxRepositories) error {
 		current, err := repos.Identities.GetByID(ctx, targetID)
@@ -237,33 +228,29 @@ func (s *IdentityService) UpdateRoles(ctx context.Context, caller domain.Claims,
 			return fmt.Errorf("replace identity roles: %w", err)
 		}
 
-		previousRoles = slices.Clone(current.Roles)
+		previousRoles := slices.Clone(current.Roles)
 		current.Roles = newRoles
 		current.UpdatedAt = now
 		updated = current
-		changed = true
+
+		evt := domain.IdentityRolesUpdatedEvent{
+			Meta: domain.EventMeta{
+				EventID:       uuid.New(),
+				OccurredAt:    now,
+				Producer:      domain.ServiceProducerName,
+				CorrelationID: CorrelationIDFromContext(ctx),
+			},
+			IdentityID:    updated.ID,
+			PreviousRoles: previousRoles,
+			CurrentRoles:  updated.Roles,
+		}
+		if err := repos.Events.PublishIdentityRolesUpdated(ctx, evt); err != nil {
+			return fmt.Errorf("enqueue identity roles updated event (identity_id=%s, event_id=%s): %w", updated.ID, evt.Meta.EventID, err)
+		}
 		return nil
 	})
 	if err != nil {
 		return domain.Identity{}, err
-	}
-	if !changed {
-		return updated, nil
-	}
-
-	evt := domain.IdentityRolesUpdatedEvent{
-		Meta: domain.EventMeta{
-			EventID:       uuid.New(),
-			OccurredAt:    s.clock.Now(),
-			Producer:      domain.ServiceProducerName,
-			CorrelationID: CorrelationIDFromContext(ctx),
-		},
-		IdentityID:    updated.ID,
-		PreviousRoles: previousRoles,
-		CurrentRoles:  updated.Roles,
-	}
-	if err := s.publisher.PublishIdentityRolesUpdated(ctx, evt); err != nil {
-		return updated, fmt.Errorf("publish identity roles updated event (identity_id=%s, event_id=%s): %w", updated.ID, evt.Meta.EventID, err)
 	}
 
 	return updated, nil
@@ -279,10 +266,7 @@ func (s *IdentityService) DeactivateIdentity(ctx context.Context, caller domain.
 		return domain.Identity{}, domain.NewValidationError("reason must be at most 256 characters")
 	}
 
-	var (
-		updated     domain.Identity
-		deactivated bool
-	)
+	var updated domain.Identity
 
 	err := s.uow.WithinTx(ctx, func(ctx context.Context, repos TxRepositories) error {
 		current, err := repos.Identities.GetByID(ctx, targetID)
@@ -319,28 +303,24 @@ func (s *IdentityService) DeactivateIdentity(ctx context.Context, caller domain.
 		current.UpdatedAt = now
 		current.DeactivatedAt = &now
 		updated = current
-		deactivated = true
+
+		evt := domain.IdentityDeactivatedEvent{
+			Meta: domain.EventMeta{
+				EventID:       uuid.New(),
+				OccurredAt:    now,
+				Producer:      domain.ServiceProducerName,
+				CorrelationID: CorrelationIDFromContext(ctx),
+			},
+			IdentityID: updated.ID,
+			Reason:     reason,
+		}
+		if err := repos.Events.PublishIdentityDeactivated(ctx, evt); err != nil {
+			return fmt.Errorf("enqueue identity deactivated event (identity_id=%s, event_id=%s): %w", updated.ID, evt.Meta.EventID, err)
+		}
 		return nil
 	})
 	if err != nil {
 		return domain.Identity{}, err
-	}
-	if !deactivated {
-		return updated, nil
-	}
-
-	evt := domain.IdentityDeactivatedEvent{
-		Meta: domain.EventMeta{
-			EventID:       uuid.New(),
-			OccurredAt:    s.clock.Now(),
-			Producer:      domain.ServiceProducerName,
-			CorrelationID: CorrelationIDFromContext(ctx),
-		},
-		IdentityID: updated.ID,
-		Reason:     reason,
-	}
-	if err := s.publisher.PublishIdentityDeactivated(ctx, evt); err != nil {
-		return updated, fmt.Errorf("publish identity deactivated event (identity_id=%s, event_id=%s): %w", updated.ID, evt.Meta.EventID, err)
 	}
 
 	return updated, nil

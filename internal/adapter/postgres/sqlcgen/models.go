@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type Identity struct {
@@ -24,6 +25,19 @@ type Identity struct {
 type IdentityRole struct {
 	IdentityID uuid.UUID
 	Role       string
+}
+
+type OutboxEvent struct {
+	ID            int64
+	EventID       uuid.UUID
+	Subject       string
+	CorrelationID string
+	Payload       []byte
+	CreatedAt     time.Time
+	PublishedAt   *time.Time
+	Attempts      int32
+	LastError     pgtype.Text
+	NextAttemptAt time.Time
 }
 
 type RefreshToken struct {

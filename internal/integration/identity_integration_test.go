@@ -54,13 +54,13 @@ func TestIdentityEndToEnd(t *testing.T) {
 	}
 
 	// Clean tables for deterministic test run (and clean up afterward so local dev DB stays fresh)
-	if _, err := pool.Exec(ctx, "TRUNCATE TABLE refresh_tokens, identity_roles, identities CASCADE"); err != nil {
+	if _, err := pool.Exec(ctx, "TRUNCATE TABLE outbox_events, refresh_tokens, identity_roles, identities RESTART IDENTITY CASCADE"); err != nil {
 		t.Fatalf("truncate tables: %v", err)
 	}
 	t.Cleanup(func() {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanCancel()
-		_, _ = pool.Exec(cleanCtx, "TRUNCATE TABLE refresh_tokens, identity_roles, identities CASCADE")
+		_, _ = pool.Exec(cleanCtx, "TRUNCATE TABLE outbox_events, refresh_tokens, identity_roles, identities RESTART IDENTITY CASCADE")
 	})
 
 	nc, err := natsgo.Connect(natsURL)
@@ -97,19 +97,32 @@ func TestIdentityEndToEnd(t *testing.T) {
 	}
 	hasher := crypto.NewArgon2idHasher()
 
-	uow := postgres.NewUnitOfWork(pool)
+	outboxNotify := make(chan struct{}, 1)
+	uow := postgres.NewUnitOfWork(pool, postgres.WithOutboxNotify(outboxNotify))
 	idRepo := postgres.NewIdentityRepo(pool)
 	tokRepo := postgres.NewRefreshTokenRepo(pool)
 
 	authSvc := app.NewAuthService(uow, idRepo, tokRepo, hasher, issuer, app.SystemClock{}, 7*24*time.Hour)
-	idSvc := app.NewIdentityService(uow, idRepo, hasher, publisher, app.SystemClock{})
+	idSvc := app.NewIdentityService(uow, idRepo, hasher, app.SystemClock{})
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	relayCtx, cancelRelay := context.WithCancel(ctx)
+	relayDone := make(chan struct{})
+	relay := postgres.NewOutboxRelay(pool, publisher, logger, postgres.WithNotifyChannel(outboxNotify))
+	go func() {
+		defer close(relayDone)
+		relay.Run(relayCtx)
+	}()
+	t.Cleanup(func() {
+		cancelRelay()
+		<-relayDone
+	})
 
 	created, err := idSvc.BootstrapSteward(ctx, "elrond@rivendell.elf", "Elrond", "elrond-steward-pass-123")
 	if err != nil || !created {
 		t.Fatalf("bootstrap steward: created=%v err=%v", created, err)
 	}
 
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	srv := httptest.NewServer(httpadapter.NewServer(authSvc, idSvc, func(ctx context.Context) error {
 		return pool.Ping(ctx)
 	}, logger).Handler())
@@ -219,6 +232,23 @@ func TestIdentityEndToEnd(t *testing.T) {
 
 	if len(subjects) != 4 {
 		t.Fatalf("expected 4 JetStream events, got %d: %v", len(subjects), subjects)
+	}
+
+	// 6. Verify all 4 outbox_events rows were persisted and marked published_at IS NOT NULL.
+	// Poll briefly because the 4th JetStream message can arrive before the relay's Postgres tx commits.
+	var totalOutbox, unpublishedOutbox int
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := pool.QueryRow(ctx, "SELECT COUNT(*), COUNT(*) FILTER (WHERE published_at IS NULL) FROM outbox_events").Scan(&totalOutbox, &unpublishedOutbox); err != nil {
+			t.Fatalf("query outbox_events: %v", err)
+		}
+		if totalOutbox == 4 && unpublishedOutbox == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 4 published outbox_events (0 unpublished), got total=%d unpublished=%d", totalOutbox, unpublishedOutbox)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

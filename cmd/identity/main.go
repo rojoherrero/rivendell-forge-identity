@@ -136,12 +136,25 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	}
 	hasher := crypto.NewArgon2idHasher()
 
-	uow := postgres.NewUnitOfWork(pool)
+	outboxNotify := make(chan struct{}, 1)
+	uow := postgres.NewUnitOfWork(pool, postgres.WithOutboxNotify(outboxNotify))
 	identityRepo := postgres.NewIdentityRepo(pool)
 	refreshTokenRepo := postgres.NewRefreshTokenRepo(pool)
 
 	authSvc := app.NewAuthService(uow, identityRepo, refreshTokenRepo, hasher, issuer, app.SystemClock{}, cfg.RefreshTokenTTL)
-	identitySvc := app.NewIdentityService(uow, identityRepo, hasher, publisher, app.SystemClock{})
+	identitySvc := app.NewIdentityService(uow, identityRepo, hasher, app.SystemClock{})
+
+	relayCtx, cancelRelay := context.WithCancel(context.Background())
+	relayDone := make(chan struct{})
+	relay := postgres.NewOutboxRelay(pool, publisher, logger, postgres.WithNotifyChannel(outboxNotify))
+	go func() {
+		defer close(relayDone)
+		relay.Run(relayCtx)
+	}()
+	defer func() {
+		cancelRelay()
+		<-relayDone
+	}()
 
 	if cfg.BootstrapStewardEmail != "" && cfg.BootstrapStewardPass != "" {
 		created, err := identitySvc.BootstrapSteward(ctx, cfg.BootstrapStewardEmail, cfg.BootstrapStewardName, cfg.BootstrapStewardPass)

@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	natsadapter "github.com/rojoherrero/rivendell-forge-identity/internal/adapter/nats"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/adapter/postgres/sqlcgen"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/app"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/domain"
@@ -18,11 +19,26 @@ import (
 const pgUniqueViolationCode = "23505"
 
 type UnitOfWork struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	notifyCh chan<- struct{}
 }
 
-func NewUnitOfWork(pool *pgxpool.Pool) *UnitOfWork {
-	return &UnitOfWork{pool: pool}
+type UnitOfWorkOption func(*UnitOfWork)
+
+// WithOutboxNotify wakes an OutboxRelay immediately after any transaction commits
+// with one or more enqueued outbox events.
+func WithOutboxNotify(ch chan<- struct{}) UnitOfWorkOption {
+	return func(u *UnitOfWork) {
+		u.notifyCh = ch
+	}
+}
+
+func NewUnitOfWork(pool *pgxpool.Pool, opts ...UnitOfWorkOption) *UnitOfWork {
+	u := &UnitOfWork{pool: pool}
+	for _, opt := range opts {
+		opt(u)
+	}
+	return u
 }
 
 func (u *UnitOfWork) WithinTx(ctx context.Context, fn func(ctx context.Context, repos app.TxRepositories) error) error {
@@ -35,9 +51,11 @@ func (u *UnitOfWork) WithinTx(ctx context.Context, fn func(ctx context.Context, 
 	}()
 
 	q := sqlcgen.New(tx)
+	outbox := &outboxEventWriter{q: q}
 	repos := app.TxRepositories{
 		Identities:    &IdentityRepo{q: q},
 		RefreshTokens: &RefreshTokenRepo{q: q},
+		Events:        outbox,
 	}
 
 	if err := fn(ctx, repos); err != nil {
@@ -46,6 +64,58 @@ func (u *UnitOfWork) WithinTx(ctx context.Context, fn func(ctx context.Context, 
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit postgres tx: %w", err)
 	}
+	if outbox.enqueued > 0 && u.notifyCh != nil {
+		select {
+		case u.notifyCh <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+type outboxEventWriter struct {
+	q        *sqlcgen.Queries
+	enqueued int
+}
+
+func (w *outboxEventWriter) PublishIdentityCreated(ctx context.Context, event domain.IdentityCreatedEvent) error {
+	enc, err := natsadapter.EncodeIdentityCreated(event)
+	if err != nil {
+		return err
+	}
+	return w.insert(ctx, enc, event.Meta.OccurredAt)
+}
+
+func (w *outboxEventWriter) PublishIdentityRolesUpdated(ctx context.Context, event domain.IdentityRolesUpdatedEvent) error {
+	enc, err := natsadapter.EncodeIdentityRolesUpdated(event)
+	if err != nil {
+		return err
+	}
+	return w.insert(ctx, enc, event.Meta.OccurredAt)
+}
+
+func (w *outboxEventWriter) PublishIdentityDeactivated(ctx context.Context, event domain.IdentityDeactivatedEvent) error {
+	enc, err := natsadapter.EncodeIdentityDeactivated(event)
+	if err != nil {
+		return err
+	}
+	return w.insert(ctx, enc, event.Meta.OccurredAt)
+}
+
+func (w *outboxEventWriter) insert(ctx context.Context, enc natsadapter.EncodedEvent, createdAt time.Time) error {
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	if err := w.q.InsertOutboxEvent(ctx, sqlcgen.InsertOutboxEventParams{
+		EventID:       enc.EventID,
+		Subject:       enc.Subject,
+		CorrelationID: enc.CorrelationID,
+		Payload:       enc.Payload,
+		CreatedAt:     createdAt,
+	}); err != nil {
+		return fmt.Errorf("insert outbox event %s: %w", enc.Subject, err)
+	}
+	w.enqueued++
 	return nil
 }
 
