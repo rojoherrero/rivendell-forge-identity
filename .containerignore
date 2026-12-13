@@ -1,0 +1,9 @@
+.git
+dev
+README.md
+AGENTS.md
+Makefile
+buf.gen.yaml
+sqlc.yaml
+Containerfile
+.containerignore

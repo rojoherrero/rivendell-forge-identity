@@ -38,7 +38,7 @@ flowchart LR
 
 1. Start shared Postgres + NATS JetStream from `rivendell-forge-docs/infra/`:
    ```bash
-   podman-compose -f ../rivendell-forge-docs/infra/compose.yml up -d
+   podman-compose -f ../rivendell-forge-docs/infra/compose.yml up -d postgres nats
    ```
 2. Run the service natively:
    ```bash
