@@ -183,6 +183,73 @@ func (r *IdentityRepo) Count(ctx context.Context) (int64, error) {
 	return r.q.CountIdentities(ctx)
 }
 
+func (r *IdentityRepo) List(ctx context.Context, filter domain.ListIdentitiesFilter) (domain.IdentityPage, error) {
+	statusFilter := ""
+	if filter.Status != nil {
+		statusFilter = string(*filter.Status)
+	}
+	roleFilter := ""
+	if filter.Role != nil {
+		roleFilter = string(*filter.Role)
+	}
+
+	total, err := r.q.CountIdentitiesFiltered(ctx, sqlcgen.CountIdentitiesFilteredParams{
+		Column1: statusFilter,
+		Column2: roleFilter,
+	})
+	if err != nil {
+		return domain.IdentityPage{}, fmt.Errorf("count filtered identities: %w", err)
+	}
+	if total == 0 {
+		return domain.IdentityPage{Items: []domain.Identity{}, Total: 0}, nil
+	}
+
+	rows, err := r.q.ListIdentitiesFiltered(ctx, sqlcgen.ListIdentitiesFilteredParams{
+		Column1: statusFilter,
+		Column2: roleFilter,
+		Limit:   int32(filter.Limit),
+		Offset:  int32(filter.Offset),
+	})
+	if err != nil {
+		return domain.IdentityPage{}, fmt.Errorf("list filtered identities: %w", err)
+	}
+
+	ids := make([]uuid.UUID, len(rows))
+	for i, row := range rows {
+		ids[i] = row.ID
+	}
+	roleRows, err := r.q.ListRolesByIdentityIDs(ctx, ids)
+	if err != nil {
+		return domain.IdentityPage{}, fmt.Errorf("list roles for identities: %w", err)
+	}
+
+	rolesByID := make(map[uuid.UUID][]domain.Role, len(rows))
+	for _, rr := range roleRows {
+		rolesByID[rr.IdentityID] = append(rolesByID[rr.IdentityID], domain.Role(rr.Role))
+	}
+
+	items := make([]domain.Identity, len(rows))
+	for i, row := range rows {
+		roles := rolesByID[row.ID]
+		if roles == nil {
+			roles = []domain.Role{}
+		}
+		items[i] = domain.Identity{
+			ID:            row.ID,
+			Email:         row.Email,
+			DisplayName:   row.DisplayName,
+			PasswordHash:  row.PasswordHash,
+			Roles:         roles,
+			Status:        domain.Status(row.Status),
+			CreatedAt:     row.CreatedAt,
+			UpdatedAt:     row.UpdatedAt,
+			DeactivatedAt: row.DeactivatedAt,
+		}
+	}
+
+	return domain.IdentityPage{Items: items, Total: total}, nil
+}
+
 func (r *IdentityRepo) ReplaceRoles(ctx context.Context, id uuid.UUID, roles []domain.Role, updatedAt time.Time) error {
 	if err := r.q.DeleteIdentityRoles(ctx, id); err != nil {
 		return fmt.Errorf("delete identity roles: %w", err)

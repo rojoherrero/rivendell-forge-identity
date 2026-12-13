@@ -189,6 +189,22 @@ func (s *IdentityService) GetIdentity(ctx context.Context, caller domain.Claims,
 	return s.identities.GetByID(ctx, targetID)
 }
 
+func (s *IdentityService) ListIdentities(ctx context.Context, caller domain.Claims, filter domain.ListIdentitiesFilter) (domain.IdentityPage, error) {
+	if !caller.HasRole(domain.RoleSteward) {
+		return domain.IdentityPage{}, domain.ErrForbidden
+	}
+	if filter.Limit == 0 {
+		filter.Limit = 50
+	}
+	if filter.Limit < 1 || filter.Limit > 100 {
+		return domain.IdentityPage{}, domain.NewValidationError("limit must be between 1 and 100")
+	}
+	if filter.Offset < 0 {
+		return domain.IdentityPage{}, domain.NewValidationError("offset must be greater than or equal to 0")
+	}
+	return s.identities.List(ctx, filter)
+}
+
 func (s *IdentityService) UpdateRoles(ctx context.Context, caller domain.Claims, targetID uuid.UUID, rawRoles []string) (domain.Identity, error) {
 	if !caller.HasRole(domain.RoleSteward) {
 		return domain.Identity{}, domain.ErrForbidden

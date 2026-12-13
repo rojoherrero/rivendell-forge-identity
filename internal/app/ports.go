@@ -12,6 +12,7 @@ type IdentityRepository interface {
 	Create(ctx context.Context, identity domain.Identity) error
 	GetByID(ctx context.Context, id uuid.UUID) (domain.Identity, error)
 	GetByEmail(ctx context.Context, email string) (domain.Identity, error)
+	List(ctx context.Context, filter domain.ListIdentitiesFilter) (domain.IdentityPage, error)
 	Count(ctx context.Context) (int64, error)
 	ReplaceRoles(ctx context.Context, id uuid.UUID, roles []domain.Role, updatedAt time.Time) error
 	Deactivate(ctx context.Context, id uuid.UUID, deactivatedAt time.Time) error

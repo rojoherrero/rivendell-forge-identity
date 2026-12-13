@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,6 +52,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/auth/me", s.requireAuth(http.HandlerFunc(s.handleMe)))
 
 	// Identities endpoints
+	mux.Handle("GET /v1/identities", s.requireAuth(http.HandlerFunc(s.handleListIdentities)))
 	mux.Handle("POST /v1/identities", s.requireAuth(http.HandlerFunc(s.handleCreateIdentity)))
 	mux.Handle("GET /v1/identities/{identity_id}", s.requireAuth(http.HandlerFunc(s.handleGetIdentity)))
 	mux.Handle("PUT /v1/identities/{identity_id}/roles", s.requireAuth(http.HandlerFunc(s.handleUpdateRoles)))
@@ -87,6 +89,11 @@ func toIdentityResponse(id domain.Identity) identityResponse {
 		UpdatedAt:     id.UpdatedAt.UTC(),
 		DeactivatedAt: id.DeactivatedAt,
 	}
+}
+
+type identityListResponse struct {
+	Items []identityResponse `json:"items"`
+	Total int64              `json:"total"`
 }
 
 type tokenPairResponse struct {
@@ -218,6 +225,65 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, toIdentityResponse(identity))
+}
+
+func (s *Server) handleListIdentities(w http.ResponseWriter, r *http.Request) {
+	claims, ok := claimsFromContext(r.Context())
+	if !ok {
+		s.writeDomainError(w, r, domain.ErrUnauthorized)
+		return
+	}
+
+	q := r.URL.Query()
+	var filter domain.ListIdentitiesFilter
+
+	if rawStatus := strings.TrimSpace(q.Get("status")); rawStatus != "" {
+		st, err := domain.ParseStatus(rawStatus)
+		if err != nil {
+			s.writeDomainError(w, r, err)
+			return
+		}
+		filter.Status = &st
+	}
+	if rawRole := strings.TrimSpace(q.Get("role")); rawRole != "" {
+		role, err := domain.ParseRole(rawRole)
+		if err != nil {
+			s.writeDomainError(w, r, err)
+			return
+		}
+		filter.Role = &role
+	}
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil || limit < 1 || limit > 100 {
+			s.writeDomainError(w, r, domain.NewValidationError("limit must be an integer between 1 and 100"))
+			return
+		}
+		filter.Limit = limit
+	}
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		offset, err := strconv.Atoi(rawOffset)
+		if err != nil || offset < 0 {
+			s.writeDomainError(w, r, domain.NewValidationError("offset must be an integer greater than or equal to 0"))
+			return
+		}
+		filter.Offset = offset
+	}
+
+	page, err := s.identities.ListIdentities(r.Context(), claims, filter)
+	if err != nil {
+		s.writeDomainError(w, r, err)
+		return
+	}
+
+	items := make([]identityResponse, len(page.Items))
+	for i, id := range page.Items {
+		items[i] = toIdentityResponse(id)
+	}
+	writeJSON(w, http.StatusOK, identityListResponse{
+		Items: items,
+		Total: page.Total,
+	})
 }
 
 func (s *Server) handleCreateIdentity(w http.ResponseWriter, r *http.Request) {

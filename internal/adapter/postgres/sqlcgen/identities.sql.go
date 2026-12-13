@@ -23,6 +23,28 @@ func (q *Queries) CountIdentities(ctx context.Context) (int64, error) {
 	return count, err
 }
 
+const countIdentitiesFiltered = `-- name: CountIdentitiesFiltered :one
+SELECT COUNT(*)
+FROM identities i
+WHERE ($1::text = '' OR i.status = $1)
+  AND ($2::text = '' OR EXISTS (
+      SELECT 1 FROM identity_roles r
+      WHERE r.identity_id = i.id AND r.role = $2
+  ))
+`
+
+type CountIdentitiesFilteredParams struct {
+	Column1 string
+	Column2 string
+}
+
+func (q *Queries) CountIdentitiesFiltered(ctx context.Context, arg CountIdentitiesFilteredParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countIdentitiesFiltered, arg.Column1, arg.Column2)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createIdentity = `-- name: CreateIdentity :exec
 INSERT INTO identities (
     id, email, display_name, password_hash, status, created_at, updated_at, deactivated_at
@@ -171,6 +193,59 @@ func (q *Queries) ListActiveStewardIDsForUpdate(ctx context.Context) ([]uuid.UUI
 	return items, nil
 }
 
+const listIdentitiesFiltered = `-- name: ListIdentitiesFiltered :many
+SELECT i.id, i.email, i.display_name, i.password_hash, i.status, i.created_at, i.updated_at, i.deactivated_at
+FROM identities i
+WHERE ($1::text = '' OR i.status = $1)
+  AND ($2::text = '' OR EXISTS (
+      SELECT 1 FROM identity_roles r
+      WHERE r.identity_id = i.id AND r.role = $2
+  ))
+ORDER BY i.created_at ASC, i.id ASC
+LIMIT $3 OFFSET $4
+`
+
+type ListIdentitiesFilteredParams struct {
+	Column1 string
+	Column2 string
+	Limit   int32
+	Offset  int32
+}
+
+func (q *Queries) ListIdentitiesFiltered(ctx context.Context, arg ListIdentitiesFilteredParams) ([]Identity, error) {
+	rows, err := q.db.Query(ctx, listIdentitiesFiltered,
+		arg.Column1,
+		arg.Column2,
+		arg.Limit,
+		arg.Offset,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Identity{}
+	for rows.Next() {
+		var i Identity
+		if err := rows.Scan(
+			&i.ID,
+			&i.Email,
+			&i.DisplayName,
+			&i.PasswordHash,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeactivatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listIdentityRoles = `-- name: ListIdentityRoles :many
 SELECT role
 FROM identity_roles
@@ -191,6 +266,33 @@ func (q *Queries) ListIdentityRoles(ctx context.Context, identityID uuid.UUID) (
 			return nil, err
 		}
 		items = append(items, role)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRolesByIdentityIDs = `-- name: ListRolesByIdentityIDs :many
+SELECT identity_id, role
+FROM identity_roles
+WHERE identity_id = ANY($1::uuid[])
+ORDER BY identity_id, role
+`
+
+func (q *Queries) ListRolesByIdentityIDs(ctx context.Context, dollar_1 []uuid.UUID) ([]IdentityRole, error) {
+	rows, err := q.db.Query(ctx, listRolesByIdentityIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []IdentityRole{}
+	for rows.Next() {
+		var i IdentityRole
+		if err := rows.Scan(&i.IdentityID, &i.Role); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

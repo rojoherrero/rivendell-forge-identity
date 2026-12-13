@@ -68,6 +68,15 @@ const (
 	StatusDeactivated Status = "deactivated"
 )
 
+func ParseStatus(raw string) (Status, error) {
+	switch Status(raw) {
+	case StatusActive, StatusDeactivated:
+		return Status(raw), nil
+	default:
+		return "", NewValidationError("invalid status: " + raw)
+	}
+}
+
 func NormalizeEmail(raw string) (string, error) {
 	trimmed := strings.ToLower(strings.TrimSpace(raw))
 	if trimmed == "" {
@@ -115,4 +124,16 @@ func (i Identity) IsActive() bool {
 
 func (i Identity) HasRole(role Role) bool {
 	return slices.Contains(i.Roles, role)
+}
+
+type ListIdentitiesFilter struct {
+	Status *Status
+	Role   *Role
+	Limit  int
+	Offset int
+}
+
+type IdentityPage struct {
+	Items []Identity
+	Total int64
 }

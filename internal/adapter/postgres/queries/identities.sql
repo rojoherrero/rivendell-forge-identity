@@ -50,3 +50,29 @@ SET status = 'deactivated',
     updated_at = $2,
     deactivated_at = $2
 WHERE id = $1;
+
+-- name: CountIdentitiesFiltered :one
+SELECT COUNT(*)
+FROM identities i
+WHERE ($1::text = '' OR i.status = $1)
+  AND ($2::text = '' OR EXISTS (
+      SELECT 1 FROM identity_roles r
+      WHERE r.identity_id = i.id AND r.role = $2
+  ));
+
+-- name: ListIdentitiesFiltered :many
+SELECT i.id, i.email, i.display_name, i.password_hash, i.status, i.created_at, i.updated_at, i.deactivated_at
+FROM identities i
+WHERE ($1::text = '' OR i.status = $1)
+  AND ($2::text = '' OR EXISTS (
+      SELECT 1 FROM identity_roles r
+      WHERE r.identity_id = i.id AND r.role = $2
+  ))
+ORDER BY i.created_at ASC, i.id ASC
+LIMIT $3 OFFSET $4;
+
+-- name: ListRolesByIdentityIDs :many
+SELECT identity_id, role
+FROM identity_roles
+WHERE identity_id = ANY($1::uuid[])
+ORDER BY identity_id, role;

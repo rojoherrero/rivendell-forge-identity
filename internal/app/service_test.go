@@ -108,6 +108,30 @@ func (m *memTx) Count(_ context.Context) (int64, error) {
 	return int64(len(m.identities)), nil
 }
 
+func (m *memTx) List(_ context.Context, filter domain.ListIdentitiesFilter) (domain.IdentityPage, error) {
+	var all []domain.Identity
+	for _, id := range m.identities {
+		if filter.Status != nil && id.Status != *filter.Status {
+			continue
+		}
+		if filter.Role != nil && !id.HasRole(*filter.Role) {
+			continue
+		}
+		id.Roles = slices.Clone(id.Roles)
+		all = append(all, id)
+	}
+	slices.SortFunc(all, func(a, b domain.Identity) int {
+		if cmp := a.CreatedAt.Compare(b.CreatedAt); cmp != 0 {
+			return cmp
+		}
+		return slices.Compare(a.ID[:], b.ID[:])
+	})
+	total := int64(len(all))
+	start := min(filter.Offset, len(all))
+	end := min(start+filter.Limit, len(all))
+	return domain.IdentityPage{Items: all[start:end], Total: total}, nil
+}
+
 func (m *memTx) ReplaceRoles(_ context.Context, id uuid.UUID, roles []domain.Role, updatedAt time.Time) error {
 	found, ok := m.identities[id]
 	if !ok {
@@ -325,6 +349,11 @@ func (r memIdentityRepoFixed) GetByEmail(ctx context.Context, email string) (dom
 }
 func (r memIdentityRepoFixed) Count(ctx context.Context) (int64, error) {
 	return r.s.Count(ctx)
+}
+func (r memIdentityRepoFixed) List(ctx context.Context, filter domain.ListIdentitiesFilter) (domain.IdentityPage, error) {
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	return (&memTx{identities: r.s.identities, tokens: r.s.tokens}).List(ctx, filter)
 }
 func (r memIdentityRepoFixed) ReplaceRoles(ctx context.Context, id uuid.UUID, roles []domain.Role, updatedAt time.Time) error {
 	return r.u.WithinTx(ctx, func(ctx context.Context, repos app.TxRepositories) error {
@@ -561,6 +590,52 @@ func TestRBACGuards(t *testing.T) {
 
 	if _, err := h.ident.GetIdentity(ctx, smithCaller, uuid.New()); !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden for non-steward getting another identity, got %v", err)
+	}
+	if _, err := h.ident.ListIdentities(ctx, smithCaller, domain.ListIdentitiesFilter{}); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for non-steward listing identities, got %v", err)
+	}
+}
+
+func TestListIdentitiesFiltersAndPagination(t *testing.T) {
+	h := newHarness()
+	ctx := context.Background()
+
+	if _, err := h.ident.BootstrapSteward(ctx, "elrond@rivendell.elf", "Elrond", "super-secret-pass-123"); err != nil {
+		t.Fatal(err)
+	}
+	elrond, _ := h.store.GetByEmail(ctx, "elrond@rivendell.elf")
+	caller := domain.Claims{Subject: elrond.ID, Email: elrond.Email, Roles: elrond.Roles}
+
+	h.clock.now = h.clock.now.Add(time.Minute)
+	smith, err := h.ident.CreateIdentity(ctx, caller, app.CreateIdentityInput{
+		Email:       "celebrimbor@rivendell.elf",
+		DisplayName: "Celebrimbor",
+		Password:    "mithril-forging-1234",
+		Roles:       []string{"smith"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.clock.now = h.clock.now.Add(time.Minute)
+	if _, err := h.ident.DeactivateIdentity(ctx, caller, smith.ID, "retired"); err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := h.ident.ListIdentities(ctx, caller, domain.ListIdentitiesFilter{})
+	if err != nil || all.Total != 2 || len(all.Items) != 2 {
+		t.Fatalf("expected 2 identities, got total=%d len=%d err=%v", all.Total, len(all.Items), err)
+	}
+
+	deactivated := domain.StatusDeactivated
+	onlyDeactivated, err := h.ident.ListIdentities(ctx, caller, domain.ListIdentitiesFilter{Status: &deactivated})
+	if err != nil || onlyDeactivated.Total != 1 || onlyDeactivated.Items[0].ID != smith.ID {
+		t.Fatalf("expected 1 deactivated identity, got %+v err=%v", onlyDeactivated, err)
+	}
+
+	stewardRole := domain.RoleSteward
+	onlyStewards, err := h.ident.ListIdentities(ctx, caller, domain.ListIdentitiesFilter{Role: &stewardRole})
+	if err != nil || onlyStewards.Total != 1 || onlyStewards.Items[0].ID != elrond.ID {
+		t.Fatalf("expected 1 steward identity, got %+v err=%v", onlyStewards, err)
 	}
 }
 

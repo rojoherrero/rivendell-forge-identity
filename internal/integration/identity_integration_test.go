@@ -47,7 +47,7 @@ func TestIdentityEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect postgres: %v", err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 
 	if err := postgres.RunMigrations(ctx, pool); err != nil {
 		t.Fatalf("run migrations: %v", err)
@@ -180,6 +180,16 @@ func TestIdentityEndToEnd(t *testing.T) {
 	doJSON(t, client, http.MethodPut, srv.URL+"/v1/identities/"+smithID+"/roles", accessToken, map[string]any{
 		"roles": []string{"master_smith"},
 	}, http.StatusOK)
+
+	// 4b. Steward lists identities with role filter
+	listResp := doJSON(t, client, http.MethodGet, srv.URL+"/v1/identities?role=master_smith&status=active", accessToken, nil, http.StatusOK)
+	if total := int(listResp["total"].(float64)); total != 1 {
+		t.Fatalf("expected total=1 active master_smith, got %d", total)
+	}
+	listedItems := listResp["items"].([]any)
+	if len(listedItems) != 1 || listedItems[0].(map[string]any)["id"].(string) != smithID {
+		t.Fatalf("unexpected listed items: %+v", listedItems)
+	}
 
 	doJSON(t, client, http.MethodPost, srv.URL+"/v1/identities/"+smithID+"/deactivate", accessToken, map[string]any{
 		"reason": "retired from the forge",
