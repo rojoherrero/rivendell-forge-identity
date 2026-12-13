@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -23,16 +24,17 @@ import (
 )
 
 type config struct {
-	Port                   string
-	DatabaseURL            string
-	NatsURL                string
-	JWTKeyID               string
-	JWTSigningPrivateKey   string
-	AccessTokenTTL         time.Duration
-	RefreshTokenTTL        time.Duration
-	BootstrapStewardEmail  string
-	BootstrapStewardName   string
-	BootstrapStewardPass   string
+	Port                  string
+	DatabaseURL           string
+	NatsURL               string
+	LogDir                string
+	JWTKeyID              string
+	JWTSigningPrivateKey  string
+	AccessTokenTTL        time.Duration
+	RefreshTokenTTL       time.Duration
+	BootstrapStewardEmail string
+	BootstrapStewardName  string
+	BootstrapStewardPass  string
 }
 
 func loadConfig() config {
@@ -40,6 +42,7 @@ func loadConfig() config {
 		Port:                  envOr("PORT", "8081"),
 		DatabaseURL:           envOr("DATABASE_URL", "postgres://identity_user:identity_dev_pass@localhost:5432/rivendell_forge?sslmode=disable"),
 		NatsURL:               envOr("NATS_URL", "nats://localhost:4222"),
+		LogDir:                os.Getenv("LOG_DIR"),
 		JWTKeyID:              envOr("JWT_KEY_ID", "rivendell-identity-key-1"),
 		JWTSigningPrivateKey:  os.Getenv("JWT_SIGNING_PRIVATE_KEY"),
 		AccessTokenTTL:        envDuration("ACCESS_TOKEN_TTL", 15*time.Minute),
@@ -59,7 +62,22 @@ func main() {
 		os.Exit(runHealthcheck(cfg.Port))
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	var logOutput io.Writer = os.Stdout
+	var logCloser io.Closer
+	if cfg.LogDir != "" {
+		fileWriter, err := newDailyFileWriter(cfg.LogDir, "identity")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "init daily file logger: %v\n", err)
+			os.Exit(1)
+		}
+		logCloser = fileWriter
+		logOutput = io.MultiWriter(os.Stdout, fileWriter)
+	}
+	if logCloser != nil {
+		defer logCloser.Close()
+	}
+
+	logger := slog.New(slog.NewJSONHandler(logOutput, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
