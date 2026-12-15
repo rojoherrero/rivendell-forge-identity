@@ -3,9 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
-	"slices"
-	"strings"
-	"unicode/utf8"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/domain"
@@ -40,80 +38,6 @@ func NewIdentityService(
 		hasher:     hasher,
 		clock:      clock,
 	}
-}
-
-// BootstrapSteward creates the initial active steward if no identities exist.
-func (s *IdentityService) BootstrapSteward(ctx context.Context, rawEmail, rawDisplayName, password string) (bool, error) {
-	email, err := domain.NormalizeEmail(rawEmail)
-	if err != nil {
-		return false, err
-	}
-	if strings.TrimSpace(rawDisplayName) == "" {
-		rawDisplayName = "Rivendell Steward"
-	}
-	displayName, err := domain.ValidateDisplayName(rawDisplayName)
-	if err != nil {
-		return false, err
-	}
-	if err := domain.ValidatePassword(password); err != nil {
-		return false, err
-	}
-
-	hash, err := s.hasher.Hash(password)
-	if err != nil {
-		return false, fmt.Errorf("hash bootstrap steward password: %w", err)
-	}
-
-	var (
-		created  bool
-		identity domain.Identity
-	)
-
-	err = s.uow.WithinTx(ctx, func(ctx context.Context, repos TxRepositories) error {
-		count, err := repos.Identities.Count(ctx)
-		if err != nil {
-			return fmt.Errorf("count identities: %w", err)
-		}
-		if count > 0 {
-			return nil
-		}
-
-		now := s.clock.Now()
-		identity = domain.Identity{
-			ID:           uuid.New(),
-			Email:        email,
-			DisplayName:  displayName,
-			PasswordHash: hash,
-			Roles:        []domain.Role{domain.RoleSteward},
-			Status:       domain.StatusActive,
-			CreatedAt:    now,
-			UpdatedAt:    now,
-		}
-		if err := repos.Identities.Create(ctx, identity); err != nil {
-			return fmt.Errorf("create bootstrap steward: %w", err)
-		}
-		evt := domain.IdentityCreatedEvent{
-			Meta: domain.EventMeta{
-				EventID:       uuid.New(),
-				OccurredAt:    now,
-				Producer:      domain.ServiceProducerName,
-				CorrelationID: CorrelationIDFromContext(ctx),
-			},
-			IdentityID:  identity.ID,
-			Email:       identity.Email,
-			DisplayName: identity.DisplayName,
-			Roles:       identity.Roles,
-		}
-		if err := repos.Events.PublishIdentityCreated(ctx, evt); err != nil {
-			return fmt.Errorf("enqueue bootstrap identity created event: %w", err)
-		}
-		created = true
-		return nil
-	})
-	if err != nil {
-		return false, err
-	}
-	return created, nil
 }
 
 func (s *IdentityService) CreateIdentity(ctx context.Context, caller domain.Claims, input CreateIdentityInput) (domain.Identity, error) {
@@ -159,12 +83,7 @@ func (s *IdentityService) CreateIdentity(ctx context.Context, caller domain.Clai
 			return err
 		}
 		evt := domain.IdentityCreatedEvent{
-			Meta: domain.EventMeta{
-				EventID:       uuid.New(),
-				OccurredAt:    now,
-				Producer:      domain.ServiceProducerName,
-				CorrelationID: CorrelationIDFromContext(ctx),
-			},
+			Meta:        newEventMeta(ctx, now),
 			IdentityID:  identity.ID,
 			Email:       identity.Email,
 			DisplayName: identity.DisplayName,
@@ -178,7 +97,6 @@ func (s *IdentityService) CreateIdentity(ctx context.Context, caller domain.Clai
 	if err != nil {
 		return domain.Identity{}, err
 	}
-
 	return identity, nil
 }
 
@@ -205,139 +123,22 @@ func (s *IdentityService) ListIdentities(ctx context.Context, caller domain.Clai
 	return s.identities.List(ctx, filter)
 }
 
-func (s *IdentityService) UpdateRoles(ctx context.Context, caller domain.Claims, targetID uuid.UUID, rawRoles []string) (domain.Identity, error) {
-	if !caller.HasRole(domain.RoleSteward) {
-		return domain.Identity{}, domain.ErrForbidden
-	}
-
-	newRoles, err := domain.NormalizeRoles(rawRoles)
+func ensureNotLastActiveSteward(ctx context.Context, repo IdentityRepository) error {
+	stewardIDs, err := repo.ListActiveStewardIDsForUpdate(ctx)
 	if err != nil {
-		return domain.Identity{}, err
+		return fmt.Errorf("check active stewards: %w", err)
 	}
-
-	var updated domain.Identity
-
-	err = s.uow.WithinTx(ctx, func(ctx context.Context, repos TxRepositories) error {
-		current, err := repos.Identities.GetByID(ctx, targetID)
-		if err != nil {
-			return err
-		}
-
-		if domain.RolesEqual(current.Roles, newRoles) {
-			updated = current
-			return nil
-		}
-
-		// Last active steward guard.
-		if current.IsActive() && current.HasRole(domain.RoleSteward) && !slices.Contains(newRoles, domain.RoleSteward) {
-			stewardIDs, err := repos.Identities.ListActiveStewardIDsForUpdate(ctx)
-			if err != nil {
-				return fmt.Errorf("check active stewards: %w", err)
-			}
-			if len(stewardIDs) <= 1 {
-				return domain.ErrLastSteward
-			}
-		}
-
-		now := s.clock.Now()
-		if err := repos.Identities.ReplaceRoles(ctx, targetID, newRoles, now); err != nil {
-			return fmt.Errorf("replace identity roles: %w", err)
-		}
-
-		previousRoles := slices.Clone(current.Roles)
-		current.Roles = newRoles
-		current.UpdatedAt = now
-		updated = current
-
-		evt := domain.IdentityRolesUpdatedEvent{
-			Meta: domain.EventMeta{
-				EventID:       uuid.New(),
-				OccurredAt:    now,
-				Producer:      domain.ServiceProducerName,
-				CorrelationID: CorrelationIDFromContext(ctx),
-			},
-			IdentityID:    updated.ID,
-			PreviousRoles: previousRoles,
-			CurrentRoles:  updated.Roles,
-		}
-		if err := repos.Events.PublishIdentityRolesUpdated(ctx, evt); err != nil {
-			return fmt.Errorf("enqueue identity roles updated event (identity_id=%s, event_id=%s): %w", updated.ID, evt.Meta.EventID, err)
-		}
-		return nil
-	})
-	if err != nil {
-		return domain.Identity{}, err
+	if len(stewardIDs) <= 1 {
+		return domain.ErrLastSteward
 	}
-
-	return updated, nil
+	return nil
 }
 
-func (s *IdentityService) DeactivateIdentity(ctx context.Context, caller domain.Claims, targetID uuid.UUID, reason string) (domain.Identity, error) {
-	if !caller.HasRole(domain.RoleSteward) {
-		return domain.Identity{}, domain.ErrForbidden
+func newEventMeta(ctx context.Context, occurredAt time.Time) domain.EventMeta {
+	return domain.EventMeta{
+		EventID:       uuid.New(),
+		OccurredAt:    occurredAt,
+		Producer:      domain.ServiceProducerName,
+		CorrelationID: CorrelationIDFromContext(ctx),
 	}
-
-	reason = strings.TrimSpace(reason)
-	if utf8.RuneCountInString(reason) > 256 {
-		return domain.Identity{}, domain.NewValidationError("reason must be at most 256 characters")
-	}
-
-	var updated domain.Identity
-
-	err := s.uow.WithinTx(ctx, func(ctx context.Context, repos TxRepositories) error {
-		current, err := repos.Identities.GetByID(ctx, targetID)
-		if err != nil {
-			return err
-		}
-
-		// Idempotent if already deactivated.
-		if !current.IsActive() {
-			updated = current
-			return nil
-		}
-
-		// Last active steward guard.
-		if current.HasRole(domain.RoleSteward) {
-			stewardIDs, err := repos.Identities.ListActiveStewardIDsForUpdate(ctx)
-			if err != nil {
-				return fmt.Errorf("check active stewards: %w", err)
-			}
-			if len(stewardIDs) <= 1 {
-				return domain.ErrLastSteward
-			}
-		}
-
-		now := s.clock.Now()
-		if err := repos.Identities.Deactivate(ctx, targetID, now); err != nil {
-			return fmt.Errorf("deactivate identity: %w", err)
-		}
-		if err := repos.RefreshTokens.RevokeAllForIdentity(ctx, targetID, now); err != nil {
-			return fmt.Errorf("revoke identity refresh tokens: %w", err)
-		}
-
-		current.Status = domain.StatusDeactivated
-		current.UpdatedAt = now
-		current.DeactivatedAt = &now
-		updated = current
-
-		evt := domain.IdentityDeactivatedEvent{
-			Meta: domain.EventMeta{
-				EventID:       uuid.New(),
-				OccurredAt:    now,
-				Producer:      domain.ServiceProducerName,
-				CorrelationID: CorrelationIDFromContext(ctx),
-			},
-			IdentityID: updated.ID,
-			Reason:     reason,
-		}
-		if err := repos.Events.PublishIdentityDeactivated(ctx, evt); err != nil {
-			return fmt.Errorf("enqueue identity deactivated event (identity_id=%s, event_id=%s): %w", updated.ID, evt.Meta.EventID, err)
-		}
-		return nil
-	})
-	if err != nil {
-		return domain.Identity{}, err
-	}
-
-	return updated, nil
 }

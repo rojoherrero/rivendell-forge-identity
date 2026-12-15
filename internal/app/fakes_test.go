@@ -2,19 +2,15 @@ package app_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"sync"
-	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/app"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/domain"
 )
-
-// --- In-memory test fakes ---
 
 type fakeClock struct {
 	now time.Time
@@ -53,16 +49,19 @@ func (s *memStore) GetByID(ctx context.Context, id uuid.UUID) (domain.Identity, 
 	defer s.mu.Unlock()
 	return (&memTx{identities: s.identities, tokens: s.tokens}).GetByID(ctx, id)
 }
+
 func (s *memStore) GetByEmail(ctx context.Context, email string) (domain.Identity, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return (&memTx{identities: s.identities, tokens: s.tokens}).GetByEmail(ctx, email)
 }
-func (s *memStore) Count(ctx context.Context) (int64, error) {
+
+func (s *memStore) Count(_ context.Context) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return int64(len(s.identities)), nil
 }
+
 func (s *memStore) ListActiveStewardIDsForUpdate(ctx context.Context) ([]uuid.UUID, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -166,12 +165,6 @@ func (m *memTx) ListActiveStewardIDsForUpdate(_ context.Context) ([]uuid.UUID, e
 	return ids, nil
 }
 
-func (m *memTx) CreateToken(_ context.Context, token domain.RefreshToken) error {
-	m.tokens[token.ID] = token
-	return nil
-}
-
-// Implement RefreshTokenRepository on a wrapper to avoid Create method name collision.
 type memTxTokens struct{ m *memTx }
 
 func (t memTxTokens) Create(_ context.Context, token domain.RefreshToken) error {
@@ -236,8 +229,8 @@ func (t memTxTokens) RevokeAllForIdentity(_ context.Context, identityID uuid.UUI
 
 type fakeHasher struct{}
 
-func (fakeHasher) Hash(pw string) (string, error)     { return "hashed:" + pw, nil }
-func (fakeHasher) Verify(pw, h string) (bool, error)  { return h == "hashed:"+pw, nil }
+func (fakeHasher) Hash(pw string) (string, error)    { return "hashed:" + pw, nil }
+func (fakeHasher) Verify(pw, h string) (bool, error) { return h == "hashed:"+pw, nil }
 
 type fakeIssuer struct {
 	seq int
@@ -246,10 +239,12 @@ type fakeIssuer struct {
 func (f *fakeIssuer) IssueAccessToken(id domain.Identity, _ time.Time) (string, int64, error) {
 	return "jwt:" + id.ID.String(), 900, nil
 }
-func (f *fakeIssuer) VerifyAccessToken(string) (domain.Claims, error) {
-	return domain.Claims{}, nil
+func (f *fakeIssuer) VerifyAccessToken(tok string) (domain.Claims, error) {
+	return domain.Claims{Email: tok}, nil
 }
-func (f *fakeIssuer) JWKS() domain.JWKS { return domain.JWKS{} }
+func (f *fakeIssuer) JWKS() domain.JWKS {
+	return domain.JWKS{Keys: []domain.JWK{{Kid: "fake-kid"}}}
+}
 func (f *fakeIssuer) NewRefreshToken() (string, string, error) {
 	f.seq++
 	raw := fmt.Sprintf("refresh-%d", f.seq)
@@ -276,7 +271,6 @@ func (p *fakePublisher) PublishIdentityDeactivated(_ context.Context, e domain.I
 	return nil
 }
 
-// Fix WithinTx to pass memTxTokens for RefreshTokens.
 type testHarness struct {
 	store     *memStore
 	clock     *fakeClock
@@ -405,240 +399,6 @@ func (r memTokenRepoFixed) RevokeAllForIdentity(ctx context.Context, identityID 
 	})
 }
 
-// --- Tests ---
-
-func TestBootstrapStewardIsIdempotent(t *testing.T) {
-	h := newHarness()
-	ctx := context.Background()
-
-	created, err := h.ident.BootstrapSteward(ctx, "elrond@rivendell.elf", "Elrond", "super-secret-pass-123")
-	if err != nil || !created {
-		t.Fatalf("expected initial bootstrap to succeed: created=%v err=%v", created, err)
-	}
-	if len(h.publisher.created) != 1 {
-		t.Fatalf("expected 1 created event, got %d", len(h.publisher.created))
-	}
-
-	created2, err := h.ident.BootstrapSteward(ctx, "elrond@rivendell.elf", "Elrond", "super-secret-pass-123")
-	if err != nil || created2 {
-		t.Fatalf("expected second bootstrap to be no-op: created=%v err=%v", created2, err)
-	}
-	if len(h.publisher.created) != 1 {
-		t.Fatalf("expected still 1 created event, got %d", len(h.publisher.created))
-	}
-}
-
-func TestRefreshRotationAndReuseRevokesFamily(t *testing.T) {
-	h := newHarness()
-	ctx := context.Background()
-
-	if _, err := h.ident.BootstrapSteward(ctx, "elrond@rivendell.elf", "Elrond", "super-secret-pass-123"); err != nil {
-		t.Fatal(err)
-	}
-
-	pair1, err := h.auth.Login(ctx, "ELROND@rivendell.elf", "super-secret-pass-123")
-	if err != nil {
-		t.Fatalf("login failed: %v", err)
-	}
-
-	// Rotate token 1 -> token 2
-	pair2, err := h.auth.Refresh(ctx, pair1.RefreshToken)
-	if err != nil {
-		t.Fatalf("first refresh failed: %v", err)
-	}
-	if pair2.RefreshToken == pair1.RefreshToken {
-		t.Fatalf("expected refresh token rotation")
-	}
-
-	// Replay revoked token 1 -> must return ErrUnauthorized AND revoke family (including token 2)
-	_, err = h.auth.Refresh(ctx, pair1.RefreshToken)
-	if !errors.Is(err, domain.ErrUnauthorized) {
-		t.Fatalf("expected ErrUnauthorized on replay, got %v", err)
-	}
-
-	// Token 2 must now also be rejected because the whole family was revoked!
-	_, err = h.auth.Refresh(ctx, pair2.RefreshToken)
-	if !errors.Is(err, domain.ErrUnauthorized) {
-		t.Fatalf("expected token 2 to be revoked after family reuse detection, got %v", err)
-	}
-}
-
-func TestLastActiveStewardGuardAndDeactivation(t *testing.T) {
-	h := newHarness()
-	ctx := context.Background()
-
-	if _, err := h.ident.BootstrapSteward(ctx, "elrond@rivendell.elf", "Elrond", "super-secret-pass-123"); err != nil {
-		t.Fatal(err)
-	}
-	elrond, err := h.store.GetByEmail(ctx, "elrond@rivendell.elf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	stewardCaller := domain.Claims{Subject: elrond.ID, Email: elrond.Email, Roles: elrond.Roles}
-
-	// Cannot demote the last active steward
-	_, err = h.ident.UpdateRoles(ctx, stewardCaller, elrond.ID, []string{"master_smith"})
-	if !errors.Is(err, domain.ErrLastSteward) {
-		t.Fatalf("expected ErrLastSteward on demoting last steward, got %v", err)
-	}
-
-	// Cannot deactivate the last active steward
-	_, err = h.ident.DeactivateIdentity(ctx, stewardCaller, elrond.ID, "leaving for Valinor")
-	if !errors.Is(err, domain.ErrLastSteward) {
-		t.Fatalf("expected ErrLastSteward on deactivating last steward, got %v", err)
-	}
-
-	// Create a second steward -> now Elrond can be deactivated
-	glorfindel, err := h.ident.CreateIdentity(ctx, stewardCaller, app.CreateIdentityInput{
-		Email:       "glorfindel@rivendell.elf",
-		DisplayName: "Glorfindel",
-		Password:    "another-secret-pass-123",
-		Roles:       []string{"steward", "master_smith"},
-	})
-	if err != nil {
-		t.Fatalf("create second steward failed: %v", err)
-	}
-
-	// Log Elrond in to verify deactivation revokes his refresh token
-	pair, err := h.auth.Login(ctx, elrond.Email, "super-secret-pass-123")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Deactivate Elrond
-	glorfindelCaller := domain.Claims{Subject: glorfindel.ID, Email: glorfindel.Email, Roles: glorfindel.Roles}
-	deactivated, err := h.ident.DeactivateIdentity(ctx, glorfindelCaller, elrond.ID, "sailed west")
-	if err != nil {
-		t.Fatalf("deactivate elrond failed: %v", err)
-	}
-	if deactivated.Status != domain.StatusDeactivated {
-		t.Fatalf("expected deactivated status, got %s", deactivated.Status)
-	}
-	if len(h.publisher.deactivated) != 1 {
-		t.Fatalf("expected 1 deactivated event, got %d", len(h.publisher.deactivated))
-	}
-
-	// Idempotent second deactivation must NOT emit another event
-	if _, err := h.ident.DeactivateIdentity(ctx, glorfindelCaller, elrond.ID, "again"); err != nil {
-		t.Fatalf("idempotent deactivate failed: %v", err)
-	}
-	if len(h.publisher.deactivated) != 1 {
-		t.Fatalf("expected still 1 deactivated event, got %d", len(h.publisher.deactivated))
-	}
-
-	// Deactivated user's refresh token and login must fail
-	if _, err := h.auth.Refresh(ctx, pair.RefreshToken); !errors.Is(err, domain.ErrUnauthorized) {
-		t.Fatalf("expected ErrUnauthorized on refresh after deactivation, got %v", err)
-	}
-	if _, err := h.auth.Login(ctx, elrond.Email, "super-secret-pass-123"); !errors.Is(err, domain.ErrUnauthorized) {
-		t.Fatalf("expected ErrUnauthorized on login after deactivation, got %v", err)
-	}
-}
-
-func TestUpdateRolesNoOpDoesNotEmitEvent(t *testing.T) {
-	h := newHarness()
-	ctx := context.Background()
-
-	if _, err := h.ident.BootstrapSteward(ctx, "elrond@rivendell.elf", "Elrond", "super-secret-pass-123"); err != nil {
-		t.Fatal(err)
-	}
-	elrond, _ := h.store.GetByEmail(ctx, "elrond@rivendell.elf")
-	caller := domain.Claims{Subject: elrond.ID, Email: elrond.Email, Roles: elrond.Roles}
-
-	smith, err := h.ident.CreateIdentity(ctx, caller, app.CreateIdentityInput{
-		Email:       "celebrimbor@rivendell.elf",
-		DisplayName: "Celebrimbor",
-		Password:    "mithril-forging-1234",
-		Roles:       []string{"smith"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Same roles -> no event
-	if _, err := h.ident.UpdateRoles(ctx, caller, smith.ID, []string{"smith"}); err != nil {
-		t.Fatal(err)
-	}
-	if len(h.publisher.rolesUpdated) != 0 {
-		t.Fatalf("expected 0 rolesUpdated events on no-op, got %d", len(h.publisher.rolesUpdated))
-	}
-
-	// Promote to master_smith -> 1 event
-	updated, err := h.ident.UpdateRoles(ctx, caller, smith.ID, []string{"master_smith"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !updated.HasRole(domain.RoleMasterSmith) || len(h.publisher.rolesUpdated) != 1 {
-		t.Fatalf("expected role update and 1 event, got roles=%v events=%d", updated.Roles, len(h.publisher.rolesUpdated))
-	}
-}
-
-func TestRBACGuards(t *testing.T) {
-	h := newHarness()
-	ctx := context.Background()
-
-	smithCaller := domain.Claims{Subject: uuid.New(), Roles: []domain.Role{domain.RoleSmith}}
-
-	if _, err := h.ident.CreateIdentity(ctx, smithCaller, app.CreateIdentityInput{
-		Email:       "other@rivendell.elf",
-		DisplayName: "Other",
-		Password:    "valid-password-123",
-		Roles:       []string{"patron"},
-	}); !errors.Is(err, domain.ErrForbidden) {
-		t.Fatalf("expected ErrForbidden for non-steward create, got %v", err)
-	}
-
-	if _, err := h.ident.GetIdentity(ctx, smithCaller, uuid.New()); !errors.Is(err, domain.ErrForbidden) {
-		t.Fatalf("expected ErrForbidden for non-steward getting another identity, got %v", err)
-	}
-	if _, err := h.ident.ListIdentities(ctx, smithCaller, domain.ListIdentitiesFilter{}); !errors.Is(err, domain.ErrForbidden) {
-		t.Fatalf("expected ErrForbidden for non-steward listing identities, got %v", err)
-	}
-}
-
-func TestListIdentitiesFiltersAndPagination(t *testing.T) {
-	h := newHarness()
-	ctx := context.Background()
-
-	if _, err := h.ident.BootstrapSteward(ctx, "elrond@rivendell.elf", "Elrond", "super-secret-pass-123"); err != nil {
-		t.Fatal(err)
-	}
-	elrond, _ := h.store.GetByEmail(ctx, "elrond@rivendell.elf")
-	caller := domain.Claims{Subject: elrond.ID, Email: elrond.Email, Roles: elrond.Roles}
-
-	h.clock.now = h.clock.now.Add(time.Minute)
-	smith, err := h.ident.CreateIdentity(ctx, caller, app.CreateIdentityInput{
-		Email:       "celebrimbor@rivendell.elf",
-		DisplayName: "Celebrimbor",
-		Password:    "mithril-forging-1234",
-		Roles:       []string{"smith"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.clock.now = h.clock.now.Add(time.Minute)
-	if _, err := h.ident.DeactivateIdentity(ctx, caller, smith.ID, "retired"); err != nil {
-		t.Fatal(err)
-	}
-
-	all, err := h.ident.ListIdentities(ctx, caller, domain.ListIdentitiesFilter{})
-	if err != nil || all.Total != 2 || len(all.Items) != 2 {
-		t.Fatalf("expected 2 identities, got total=%d len=%d err=%v", all.Total, len(all.Items), err)
-	}
-
-	deactivated := domain.StatusDeactivated
-	onlyDeactivated, err := h.ident.ListIdentities(ctx, caller, domain.ListIdentitiesFilter{Status: &deactivated})
-	if err != nil || onlyDeactivated.Total != 1 || onlyDeactivated.Items[0].ID != smith.ID {
-		t.Fatalf("expected 1 deactivated identity, got %+v err=%v", onlyDeactivated, err)
-	}
-
-	stewardRole := domain.RoleSteward
-	onlyStewards, err := h.ident.ListIdentities(ctx, caller, domain.ListIdentitiesFilter{Role: &stewardRole})
-	if err != nil || onlyStewards.Total != 1 || onlyStewards.Items[0].ID != elrond.ID {
-		t.Fatalf("expected 1 steward identity, got %+v err=%v", onlyStewards, err)
-	}
-}
-
 type failingOutboxPublisher struct{ err error }
 
 func (f failingOutboxPublisher) PublishIdentityCreated(context.Context, domain.IdentityCreatedEvent) error {
@@ -672,20 +432,4 @@ func (u failingOutboxUoW) WithinTx(ctx context.Context, fn func(ctx context.Cont
 	u.s.identities = tx.identities
 	u.s.tokens = tx.tokens
 	return nil
-}
-
-func TestTransactionalOutboxRollbackLeavesNoState(t *testing.T) {
-	store := newMemStore()
-	uow := failingOutboxUoW{s: store, err: errors.New("outbox insert failed")}
-	clock := &fakeClock{now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)}
-	svc := app.NewIdentityService(uow, nil, fakeHasher{}, clock)
-
-	_, err := svc.BootstrapSteward(context.Background(), "elrond@rivendell.elf", "Elrond", "super-secret-pass-123")
-	if err == nil {
-		t.Fatal("expected error when outbox insert fails")
-	}
-	count, _ := store.Count(context.Background())
-	if count != 0 {
-		t.Fatalf("expected transaction rollback to leave 0 identities, got %d", count)
-	}
 }

@@ -54,3 +54,37 @@ func TestDailyFileWriter_RollsOverAtUTCMidnight(t *testing.T) {
 		t.Fatalf("day2 content mismatch: got %q, want %q", string(day2), wantDay2)
 	}
 }
+
+func TestDailyFileWriter_DefaultClockReopenCloseAndErrors(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	w, err := newDailyFileWriter(dir, "identity")
+	if err != nil {
+		t.Fatalf("newDailyFileWriter: %v", err)
+	}
+	if _, err := w.Write([]byte("line1\n")); err != nil {
+		t.Fatalf("write line1: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+	// Second close on nil file is a no-op
+	if err := w.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	// Write after close reopens transparently
+	if _, err := w.Write([]byte("line2\n")); err != nil {
+		t.Fatalf("write after close: %v", err)
+	}
+	_ = w.Close()
+
+	// Invalid dir (file path used as directory) fails fast
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newDailyFileWriter(blocker, "identity"); err == nil {
+		t.Fatal("expected error when log dir is a regular file")
+	}
+}

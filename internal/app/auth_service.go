@@ -111,6 +111,12 @@ func (s *AuthService) Login(ctx context.Context, rawEmail, password string) (dom
 	}, nil
 }
 
+type refreshTxOutcome struct {
+	unauthorized bool
+	identity     domain.Identity
+	newRawToken  string
+}
+
 func (s *AuthService) Refresh(ctx context.Context, rawRefreshToken string) (domain.TokenPair, error) {
 	if strings.TrimSpace(rawRefreshToken) == "" {
 		return domain.TokenPair{}, domain.NewValidationError("refresh_token is required")
@@ -119,93 +125,20 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefreshToken string) (doma
 	now := s.clock.Now()
 	presentedHash := s.issuer.HashRefreshToken(rawRefreshToken)
 
-	var (
-		unauthorized bool
-		identity     domain.Identity
-		newRaw       string
-	)
-
+	var outcome refreshTxOutcome
 	err := s.uow.WithinTx(ctx, func(ctx context.Context, repos TxRepositories) error {
-		tok, err := repos.RefreshTokens.GetByHashForUpdate(ctx, presentedHash)
-		if err != nil {
-			if errors.Is(err, domain.ErrNotFound) {
-				unauthorized = true
-				return nil
-			}
-			return fmt.Errorf("load refresh token: %w", err)
-		}
-
-		// Reuse detection: presenting an already-revoked token revokes its entire family.
-		// Return nil so the family revocation commits!
-		if tok.IsRevoked() {
-			if err := repos.RefreshTokens.RevokeFamily(ctx, tok.FamilyID, now); err != nil {
-				return fmt.Errorf("revoke reused token family: %w", err)
-			}
-			unauthorized = true
-			return nil
-		}
-
-		if tok.IsExpired(now) {
-			if err := repos.RefreshTokens.RevokeByHash(ctx, presentedHash, now); err != nil {
-				return fmt.Errorf("revoke expired refresh token: %w", err)
-			}
-			unauthorized = true
-			return nil
-		}
-
-		id, err := repos.Identities.GetByID(ctx, tok.IdentityID)
-		if err != nil {
-			if errors.Is(err, domain.ErrNotFound) {
-				if err := repos.RefreshTokens.RevokeFamily(ctx, tok.FamilyID, now); err != nil {
-					return fmt.Errorf("revoke orphan token family: %w", err)
-				}
-				unauthorized = true
-				return nil
-			}
-			return fmt.Errorf("load token owner: %w", err)
-		}
-
-		if !id.IsActive() {
-			if err := repos.RefreshTokens.RevokeFamily(ctx, tok.FamilyID, now); err != nil {
-				return fmt.Errorf("revoke deactivated user token family: %w", err)
-			}
-			unauthorized = true
-			return nil
-		}
-
-		raw, hash, err := s.issuer.NewRefreshToken()
-		if err != nil {
-			return fmt.Errorf("generate rotated refresh token: %w", err)
-		}
-
-		newTokenID := uuid.New()
-		next := domain.RefreshToken{
-			ID:         newTokenID,
-			IdentityID: id.ID,
-			FamilyID:   tok.FamilyID,
-			TokenHash:  hash,
-			ExpiresAt:  now.Add(s.refreshTTL),
-			CreatedAt:  now,
-		}
-		if err := repos.RefreshTokens.Create(ctx, next); err != nil {
-			return fmt.Errorf("create rotated refresh token: %w", err)
-		}
-		if err := repos.RefreshTokens.MarkReplaced(ctx, tok.ID, now, newTokenID); err != nil {
-			return fmt.Errorf("mark old refresh token replaced: %w", err)
-		}
-
-		identity = id
-		newRaw = raw
-		return nil
+		var txErr error
+		outcome, txErr = s.rotateRefreshTokenTx(ctx, repos, presentedHash, now)
+		return txErr
 	})
 	if err != nil {
 		return domain.TokenPair{}, err
 	}
-	if unauthorized {
+	if outcome.unauthorized {
 		return domain.TokenPair{}, domain.ErrUnauthorized
 	}
 
-	accessToken, expiresIn, err := s.issuer.IssueAccessToken(identity, now)
+	accessToken, expiresIn, err := s.issuer.IssueAccessToken(outcome.identity, now)
 	if err != nil {
 		return domain.TokenPair{}, fmt.Errorf("issue access token: %w", err)
 	}
@@ -214,8 +147,83 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefreshToken string) (doma
 		AccessToken:  accessToken,
 		TokenType:    "Bearer",
 		ExpiresIn:    expiresIn,
-		RefreshToken: newRaw,
+		RefreshToken: outcome.newRawToken,
 	}, nil
+}
+
+func (s *AuthService) rotateRefreshTokenTx(
+	ctx context.Context,
+	repos TxRepositories,
+	presentedHash string,
+	now time.Time,
+) (refreshTxOutcome, error) {
+	tok, err := repos.RefreshTokens.GetByHashForUpdate(ctx, presentedHash)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return refreshTxOutcome{unauthorized: true}, nil
+		}
+		return refreshTxOutcome{}, fmt.Errorf("load refresh token: %w", err)
+	}
+
+	// Reuse detection: presenting an already-revoked token revokes its entire family.
+	// Return nil error so the family revocation commits.
+	if tok.IsRevoked() {
+		return revokeFamilyAndReject(ctx, repos.RefreshTokens, tok.FamilyID, now, "revoke reused token family")
+	}
+
+	if tok.IsExpired(now) {
+		if err := repos.RefreshTokens.RevokeByHash(ctx, presentedHash, now); err != nil {
+			return refreshTxOutcome{}, fmt.Errorf("revoke expired refresh token: %w", err)
+		}
+		return refreshTxOutcome{unauthorized: true}, nil
+	}
+
+	id, err := repos.Identities.GetByID(ctx, tok.IdentityID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return revokeFamilyAndReject(ctx, repos.RefreshTokens, tok.FamilyID, now, "revoke orphan token family")
+		}
+		return refreshTxOutcome{}, fmt.Errorf("load token owner: %w", err)
+	}
+	if !id.IsActive() {
+		return revokeFamilyAndReject(ctx, repos.RefreshTokens, tok.FamilyID, now, "revoke deactivated user token family")
+	}
+
+	raw, hash, err := s.issuer.NewRefreshToken()
+	if err != nil {
+		return refreshTxOutcome{}, fmt.Errorf("generate rotated refresh token: %w", err)
+	}
+
+	newTokenID := uuid.New()
+	next := domain.RefreshToken{
+		ID:         newTokenID,
+		IdentityID: id.ID,
+		FamilyID:   tok.FamilyID,
+		TokenHash:  hash,
+		ExpiresAt:  now.Add(s.refreshTTL),
+		CreatedAt:  now,
+	}
+	if err := repos.RefreshTokens.Create(ctx, next); err != nil {
+		return refreshTxOutcome{}, fmt.Errorf("create rotated refresh token: %w", err)
+	}
+	if err := repos.RefreshTokens.MarkReplaced(ctx, tok.ID, now, newTokenID); err != nil {
+		return refreshTxOutcome{}, fmt.Errorf("mark old refresh token replaced: %w", err)
+	}
+
+	return refreshTxOutcome{identity: id, newRawToken: raw}, nil
+}
+
+func revokeFamilyAndReject(
+	ctx context.Context,
+	tokens RefreshTokenRepository,
+	familyID uuid.UUID,
+	now time.Time,
+	errContext string,
+) (refreshTxOutcome, error) {
+	if err := tokens.RevokeFamily(ctx, familyID, now); err != nil {
+		return refreshTxOutcome{}, fmt.Errorf("%s: %w", errContext, err)
+	}
+	return refreshTxOutcome{unauthorized: true}, nil
 }
 
 func (s *AuthService) Logout(ctx context.Context, rawRefreshToken string) error {

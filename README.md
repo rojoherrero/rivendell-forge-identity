@@ -46,9 +46,11 @@ flowchart LR
    BOOTSTRAP_STEWARD_PASSWORD=mithril-steward-secret \
    go run ./cmd/identity
    ```
-3. Run tests:
+3. Run checks and tests:
    ```bash
-   make test              # Fast unit tests (in-memory fakes)
+   make vet               # Go static analysis (go vet)
+   make test              # Fast unit tests with race detector (in-memory fakes)
+   make coverage          # Filtered Go statement coverage (coverage/index.html & coverage/coverage.out)
    make test-integration  # Integration tests against Postgres + NATS
    ```
 4. Regenerate contracts / SQL:

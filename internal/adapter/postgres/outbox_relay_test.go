@@ -175,6 +175,7 @@ func TestBackoffDuration_ExponentialAndCapped(t *testing.T) {
 		attempts int32
 		want     time.Duration
 	}{
+		{-1, 1 * time.Second},
 		{0, 1 * time.Second},
 		{1, 2 * time.Second},
 		{2, 4 * time.Second},
@@ -188,5 +189,103 @@ func TestBackoffDuration_ExponentialAndCapped(t *testing.T) {
 		if got := backoffDuration(tc.attempts, base, max); got != tc.want {
 			t.Errorf("attempts=%d: got %v, want %v", tc.attempts, got, tc.want)
 		}
+	}
+}
+
+type errorBatchStore struct {
+	err error
+}
+
+func (s errorBatchStore) WithPendingBatch(context.Context, time.Time, int32, func(context.Context, outboxBatchHandle) error) error {
+	return s.err
+}
+
+type failingMarkBatch struct {
+	records        []outboxRecord
+	markPubErr     error
+	markFailErr    error
+}
+
+func (b failingMarkBatch) Records() []outboxRecord { return b.records }
+func (b failingMarkBatch) MarkPublished(context.Context, int64, time.Time) error {
+	return b.markPubErr
+}
+func (b failingMarkBatch) MarkFailed(context.Context, int64, string, time.Time) error {
+	return b.markFailErr
+}
+
+type staticBatchStore struct{ batch outboxBatchHandle }
+
+func (s staticBatchStore) WithPendingBatch(ctx context.Context, _ time.Time, _ int32, fn func(context.Context, outboxBatchHandle) error) error {
+	return fn(ctx, s.batch)
+}
+
+func TestOutboxRelay_RunNotifyTickerAndErrorPaths(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	store := &fakeOutboxStore{}
+	pub := &fakeRawPublisher{}
+	notifyCh := make(chan struct{}, 1)
+	relay := newOutboxRelayWithStore(
+		store,
+		pub,
+		nil, // exercise nil logger default
+		WithPollInterval(15*time.Millisecond),
+		WithBatchSize(1),
+		WithNotifyChannel(notifyCh),
+	)
+	relay.now = func() time.Time { return now }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		relay.Run(ctx)
+	}()
+
+	// Enqueue 2 records (batchSize=1 forces drain loop iteration) and wake via notifyCh
+	store.mu.Lock()
+	store.rows = append(store.rows,
+		&fakeOutboxRow{rec: outboxRecord{ID: 10, EventID: uuid.New(), Subject: "s1"}, nextAttemptAt: now},
+		&fakeOutboxRow{rec: outboxRecord{ID: 11, EventID: uuid.New(), Subject: "s2"}, nextAttemptAt: now},
+	)
+	store.mu.Unlock()
+	notifyCh <- struct{}{}
+
+	time.Sleep(45 * time.Millisecond)
+	cancel()
+	<-done
+
+	pub.mu.Lock()
+	publishedCount := len(pub.published)
+	pub.mu.Unlock()
+	if publishedCount != 2 {
+		t.Fatalf("expected 2 published via Run/notify/ticker, got %d", publishedCount)
+	}
+
+	// drain logs store error without panicking
+	errRelay := newOutboxRelayWithStore(errorBatchStore{err: errors.New("db down")}, pub, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	errRelay.drain(context.Background())
+
+	// MarkPublished error bubbles up
+	ev := uuid.New()
+	rPubErr := newOutboxRelayWithStore(
+		staticBatchStore{batch: failingMarkBatch{records: []outboxRecord{{ID: 1, EventID: ev, Subject: "s"}}, markPubErr: errors.New("mark pub fail")}},
+		&fakeRawPublisher{},
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	if _, err := rPubErr.ProcessBatch(context.Background()); err == nil {
+		t.Fatal("expected MarkPublished error")
+	}
+
+	// MarkFailed error bubbles up
+	rFailErr := newOutboxRelayWithStore(
+		staticBatchStore{batch: failingMarkBatch{records: []outboxRecord{{ID: 2, EventID: ev, Subject: "s"}}, markFailErr: errors.New("mark fail err")}},
+		&fakeRawPublisher{failEvents: map[uuid.UUID]error{ev: errors.New("nats down")}},
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	if _, err := rFailErr.ProcessBatch(context.Background()); err == nil {
+		t.Fatal("expected MarkFailed error")
 	}
 }

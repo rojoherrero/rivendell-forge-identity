@@ -7,109 +7,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/rojoherrero/rivendell-forge-identity/internal/adapter/postgres/sqlcgen"
 )
 
 // RawEventPublisher publishes pre-encoded Protobuf payloads to NATS JetStream.
 type RawEventPublisher interface {
 	PublishRaw(ctx context.Context, subject string, eventID uuid.UUID, correlationID string, payload []byte) error
-}
-
-type outboxRecord struct {
-	ID            int64
-	EventID       uuid.UUID
-	Subject       string
-	CorrelationID string
-	Payload       []byte
-	Attempts      int32
-}
-
-type outboxBatchHandle interface {
-	Records() []outboxRecord
-	MarkPublished(ctx context.Context, id int64, publishedAt time.Time) error
-	MarkFailed(ctx context.Context, id int64, lastErr string, nextAttemptAt time.Time) error
-}
-
-type outboxBatchStore interface {
-	WithPendingBatch(ctx context.Context, now time.Time, limit int32, fn func(ctx context.Context, batch outboxBatchHandle) error) error
-}
-
-type pgOutboxStore struct {
-	pool *pgxpool.Pool
-}
-
-type pgOutboxBatch struct {
-	q       *sqlcgen.Queries
-	records []outboxRecord
-}
-
-func (b *pgOutboxBatch) Records() []outboxRecord { return b.records }
-
-func (b *pgOutboxBatch) MarkPublished(ctx context.Context, id int64, publishedAt time.Time) error {
-	ts := publishedAt
-	return b.q.MarkOutboxEventPublished(ctx, sqlcgen.MarkOutboxEventPublishedParams{
-		ID:          id,
-		PublishedAt: &ts,
-	})
-}
-
-func (b *pgOutboxBatch) MarkFailed(ctx context.Context, id int64, lastErr string, nextAttemptAt time.Time) error {
-	return b.q.MarkOutboxEventFailed(ctx, sqlcgen.MarkOutboxEventFailedParams{
-		ID:            id,
-		LastError:     pgtype.Text{String: lastErr, Valid: true},
-		NextAttemptAt: nextAttemptAt,
-	})
-}
-
-func (s *pgOutboxStore) WithPendingBatch(
-	ctx context.Context,
-	now time.Time,
-	limit int32,
-	fn func(ctx context.Context, batch outboxBatchHandle) error,
-) error {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return fmt.Errorf("begin outbox relay tx: %w", err)
-	}
-	defer func() {
-		_ = tx.Rollback(ctx)
-	}()
-
-	q := sqlcgen.New(tx)
-	rows, err := q.ClaimPendingOutboxEvents(ctx, sqlcgen.ClaimPendingOutboxEventsParams{
-		NextAttemptAt: now,
-		Limit:         limit,
-	})
-	if err != nil {
-		return fmt.Errorf("claim pending outbox events: %w", err)
-	}
-	if len(rows) == 0 {
-		return nil
-	}
-
-	records := make([]outboxRecord, len(rows))
-	for i, r := range rows {
-		records[i] = outboxRecord{
-			ID:            r.ID,
-			EventID:       r.EventID,
-			Subject:       r.Subject,
-			CorrelationID: r.CorrelationID,
-			Payload:       r.Payload,
-			Attempts:      r.Attempts,
-		}
-	}
-
-	batch := &pgOutboxBatch{q: q, records: records}
-	if err := fn(ctx, batch); err != nil {
-		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit outbox relay tx: %w", err)
-	}
-	return nil
 }
 
 // OutboxRelay polls outbox_events (using FOR UPDATE SKIP LOCKED) and publishes
