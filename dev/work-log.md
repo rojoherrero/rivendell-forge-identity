@@ -31,3 +31,11 @@ Chronological record of completed slices, refactors, verification results, and m
   - `cmd/identity`: **33.56%** (`config.go` 100%, `daily_log.go` ~90%, `main.go` entrypoint wiring excluded from unit execution)
   - **`internal/` total:** **87.61%**
 - **Verification:** `make vet` clean, `make test` (`-race`) all green, `make coverage` (`coverage/index.html` + `coverage/coverage.out`), `go test -tags=integration -c -o /dev/null ./internal/integration/...` clean, `make build-image` (`localhost/rivendell-forge-identity:local`). *(Live Postgres/NATS `make test-integration` scheduled for isolated ephemeral execution in Slice 4.5.)*
+
+
+---
+
+## 2026-12-18 — Slice 4.5: Ephemeral Integration Test Stack
+
+- Wired `make test-integration` in `Makefile` to run `go test -race -count=1 -tags=integration ./...` via `../rivendell-forge-docs/infra/run-with-test-infra.sh` against the RAM-backed `tmpfs` test stack (`127.0.0.1:5433` Postgres + `127.0.0.1:4223` NATS JetStream).
+- Verified `make test-integration` passes cleanly in isolation (`internal/integration` `1.38s`) and coexists safely alongside the running dev Compose stack without touching dev data.

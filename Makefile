@@ -1,4 +1,7 @@
 PROTO_SRC := ../rivendell-forge-docs/proto
+TEST_INFRA := ../rivendell-forge-docs/infra/run-with-test-infra.sh
+TEST_DATABASE_URL ?= postgres://identity_user:identity_dev_pass@127.0.0.1:5433/rivendell_forge?sslmode=disable
+TEST_NATS_URL ?= nats://127.0.0.1:4223
 
 .PHONY: gen-proto gen-sqlc vet test test-integration coverage build-image
 
@@ -22,7 +25,7 @@ test:
 	go test -race ./...
 
 test-integration:
-	go test -race -tags=integration ./...
+	DATABASE_URL="$(TEST_DATABASE_URL)" NATS_URL="$(TEST_NATS_URL)" $(TEST_INFRA) go test -race -count=1 -tags=integration ./...
 
 coverage:
 	@mkdir -p coverage
