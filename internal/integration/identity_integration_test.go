@@ -40,7 +40,10 @@ func TestIdentityEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	dbURL := envOr("DATABASE_URL", "postgres://identity_user:identity_dev_pass@localhost:5432/rivendell_forge?sslmode=disable")
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		t.Fatal("DATABASE_URL environment variable is required for integration tests (run via make test-integration)")
+	}
 	natsURL := envOr("NATS_URL", "nats://localhost:4222")
 
 	pool, err := pgxpool.New(ctx, dbURL)

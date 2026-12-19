@@ -1,48 +1,22 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
-	"os"
+	"net/url"
+	"strconv"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type config struct {
-	Port                  string
-	DatabaseURL           string
-	NatsURL               string
-	LogDir                string
-	JWTKeyID              string
-	JWTSigningPrivateKey  string
-	AccessTokenTTL        time.Duration
-	RefreshTokenTTL       time.Duration
-	BootstrapStewardEmail string
-	BootstrapStewardName  string
-	BootstrapStewardPass  string
+func runHealthcheck(port int) int {
+	return runHealthcheckURL("http://127.0.0.1:" + strconv.Itoa(port) + "/healthz")
 }
 
-func loadConfig() config {
-	return config{
-		Port:                  envOr("PORT", "8081"),
-		DatabaseURL:           envOr("DATABASE_URL", "postgres://identity_user:identity_dev_pass@localhost:5432/rivendell_forge?sslmode=disable"),
-		NatsURL:               envOr("NATS_URL", "nats://localhost:4222"),
-		LogDir:                os.Getenv("LOG_DIR"),
-		JWTKeyID:              envOr("JWT_KEY_ID", "rivendell-identity-key-1"),
-		JWTSigningPrivateKey:  os.Getenv("JWT_SIGNING_PRIVATE_KEY"),
-		AccessTokenTTL:        envDuration("ACCESS_TOKEN_TTL", 15*time.Minute),
-		RefreshTokenTTL:       envDuration("REFRESH_TOKEN_TTL", 7*24*time.Hour),
-		BootstrapStewardEmail: os.Getenv("BOOTSTRAP_STEWARD_EMAIL"),
-		BootstrapStewardName:  envOr("BOOTSTRAP_STEWARD_NAME", "Elrond"),
-		BootstrapStewardPass:  os.Getenv("BOOTSTRAP_STEWARD_PASSWORD"),
-	}
-}
-
-func runHealthcheck(port string) int {
-	return runHealthcheckURL("http://127.0.0.1:" + port + "/healthz")
-}
-
-func runHealthcheckURL(url string) int {
+func runHealthcheckURL(targetURL string) int {
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(url)
+	resp, err := client.Get(targetURL)
 	if err != nil {
 		return 1
 	}
@@ -53,21 +27,19 @@ func runHealthcheckURL(url string) int {
 	return 0
 }
 
-func envOr(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func envDuration(key string, fallback time.Duration) time.Duration {
-	v := os.Getenv(key)
-	if v == "" {
-		return fallback
-	}
-	d, err := time.ParseDuration(v)
+// buildPoolConfig parses databaseURL into a pgxpool.Config and applies
+// maxConnections unless pool_max_conns is already explicitly set in the DSN.
+func buildPoolConfig(databaseURL string, maxConnections int32) (*pgxpool.Config, error) {
+	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
-		return fallback
+		return nil, fmt.Errorf("parse postgres pool config: %w", err)
 	}
-	return d
+	parsed, err := url.Parse(databaseURL)
+	if err == nil && parsed.Query().Has("pool_max_conns") {
+		return poolCfg, nil
+	}
+	if maxConnections > 0 {
+		poolCfg.MaxConns = maxConnections
+	}
+	return poolCfg, nil
 }

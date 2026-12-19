@@ -1,0 +1,46 @@
+# Default non-secret configuration for rivendell-forge-identity (ADR 0011).
+# Baked into /etc/forge/default.yaml in the container image.
+# Never place secrets (DB passwords, JWT private keys, bootstrap passwords) here.
+
+server:
+  port: 8081
+  read_header_timeout: 5s
+  read_timeout: 15s
+  write_timeout: 15s
+  idle_timeout: 60s
+  shutdown_timeout: 10s
+
+database:
+  host: localhost
+  port: 5432
+  name: rivendell_forge
+  user: identity_user
+  ssl_mode: disable
+  max_connections: 10
+
+nats:
+  url: nats://localhost:4222
+  stream_name: FORGE_IDENTITY
+
+outbox:
+  poll_interval: 250ms
+  batch_size: 50
+  publish_timeout: 5s
+  base_backoff: 1s
+  max_backoff: 30s
+
+auth:
+  issuer: rivendell-forge-identity
+  audience: rivendell-forge
+  key_id: rivendell-identity-key-1
+  access_token_ttl: 15m
+  refresh_token_ttl: 168h
+  allow_ephemeral_jwt_key: false
+
+logging:
+  dir: ""
+  level: info
+
+bootstrap:
+  steward_email: ""
+  steward_name: Elrond

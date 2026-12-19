@@ -205,3 +205,48 @@ func TestEd25519TokenIssuerVerificationRefreshAndEdgeCases(t *testing.T) {
 		t.Fatal("expected distinct random refresh tokens")
 	}
 }
+
+func TestEd25519TokenIssuerCustomIssuerAndAudience(t *testing.T) {
+	priv, err := crypto.GenerateEd25519PrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := crypto.NewEd25519TokenIssuer("kid-1", priv, time.Minute, crypto.WithIssuer("")); err == nil {
+		t.Fatal("expected error for empty issuer")
+	}
+	if _, err := crypto.NewEd25519TokenIssuer("kid-1", priv, time.Minute, crypto.WithAudience("")); err == nil {
+		t.Fatal("expected error for empty audience")
+	}
+
+	customIssuer, err := crypto.NewEd25519TokenIssuer(
+		"kid-custom",
+		priv,
+		time.Minute,
+		crypto.WithIssuer("custom-issuer"),
+		crypto.WithAudience("custom-audience"),
+	)
+	if err != nil {
+		t.Fatalf("NewEd25519TokenIssuer with custom issuer/audience failed: %v", err)
+	}
+	defaultIssuer, err := crypto.NewEd25519TokenIssuer("kid-custom", priv, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id := domain.Identity{
+		ID:    uuid.New(),
+		Email: "elrond@rivendell.elf",
+		Roles: []domain.Role{domain.RoleSteward},
+	}
+	tok, _, err := customIssuer.IssueAccessToken(id, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("IssueAccessToken failed: %v", err)
+	}
+	if _, err := customIssuer.VerifyAccessToken(tok); err != nil {
+		t.Fatalf("expected custom issuer to verify its own token: %v", err)
+	}
+	if _, err := defaultIssuer.VerifyAccessToken(tok); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("expected default issuer to reject mismatched iss/aud token, got %v", err)
+	}
+}

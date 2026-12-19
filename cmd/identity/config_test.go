@@ -4,30 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 )
-
-func TestLoadConfigDefaultsAndOverrides(t *testing.T) {
-	t.Setenv("PORT", "")
-	t.Setenv("ACCESS_TOKEN_TTL", "")
-	t.Setenv("REFRESH_TOKEN_TTL", "invalid-dur")
-
-	cfg := loadConfig()
-	if cfg.Port != "8081" || cfg.AccessTokenTTL != 15*time.Minute || cfg.RefreshTokenTTL != 7*24*time.Hour {
-		t.Fatalf("unexpected defaults: %+v", cfg)
-	}
-
-	t.Setenv("PORT", "9090")
-	t.Setenv("JWT_KEY_ID", "custom-key")
-	t.Setenv("ACCESS_TOKEN_TTL", "5m")
-	t.Setenv("REFRESH_TOKEN_TTL", "24h")
-	t.Setenv("LOG_DIR", "/tmp/id-logs")
-
-	cfg = loadConfig()
-	if cfg.Port != "9090" || cfg.JWTKeyID != "custom-key" || cfg.AccessTokenTTL != 5*time.Minute || cfg.RefreshTokenTTL != 24*time.Hour || cfg.LogDir != "/tmp/id-logs" {
-		t.Fatalf("unexpected overrides: %+v", cfg)
-	}
-}
 
 func TestRunHealthcheckURL(t *testing.T) {
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -47,7 +24,30 @@ func TestRunHealthcheckURL(t *testing.T) {
 	}
 
 	// Unreachable port -> 1
-	if code := runHealthcheck("1"); code != 1 {
+	if code := runHealthcheck(1); code != 1 {
 		t.Fatalf("expected 1 for unreachable healthcheck, got %d", code)
+	}
+}
+
+func TestBuildPoolConfig(t *testing.T) {
+	cfg, err := buildPoolConfig("postgres://user:pass@localhost:5432/rivendell_forge?sslmode=disable", 18)
+	if err != nil {
+		t.Fatalf("buildPoolConfig failed: %v", err)
+	}
+	if cfg.MaxConns != 18 {
+		t.Fatalf("expected MaxConns=18, got %d", cfg.MaxConns)
+	}
+
+	// Explicit pool_max_conns in DSN takes precedence
+	cfgWithQuery, err := buildPoolConfig("postgres://user:pass@localhost:5432/rivendell_forge?sslmode=disable&pool_max_conns=7", 18)
+	if err != nil {
+		t.Fatalf("buildPoolConfig with DSN query failed: %v", err)
+	}
+	if cfgWithQuery.MaxConns != 7 {
+		t.Fatalf("expected DSN pool_max_conns=7 to win, got %d", cfgWithQuery.MaxConns)
+	}
+
+	if _, err := buildPoolConfig("://invalid-dsn", 10); err == nil {
+		t.Fatal("expected error for invalid DSN")
 	}
 }

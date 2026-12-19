@@ -30,13 +30,29 @@ type accessClaims struct {
 }
 
 type Ed25519TokenIssuer struct {
+	issuer     string
+	audience   string
 	keyID      string
 	privateKey ed25519.PrivateKey
 	publicKeys map[string]ed25519.PublicKey
 	accessTTL  time.Duration
 }
 
-func NewEd25519TokenIssuer(keyID string, privateKey ed25519.PrivateKey, accessTTL time.Duration) (*Ed25519TokenIssuer, error) {
+type TokenIssuerOption func(*Ed25519TokenIssuer)
+
+func WithIssuer(issuer string) TokenIssuerOption {
+	return func(i *Ed25519TokenIssuer) {
+		i.issuer = strings.TrimSpace(issuer)
+	}
+}
+
+func WithAudience(audience string) TokenIssuerOption {
+	return func(i *Ed25519TokenIssuer) {
+		i.audience = strings.TrimSpace(audience)
+	}
+}
+
+func NewEd25519TokenIssuer(keyID string, privateKey ed25519.PrivateKey, accessTTL time.Duration, opts ...TokenIssuerOption) (*Ed25519TokenIssuer, error) {
 	if strings.TrimSpace(keyID) == "" {
 		return nil, errors.New("jwt key id is required")
 	}
@@ -48,12 +64,26 @@ func NewEd25519TokenIssuer(keyID string, privateKey ed25519.PrivateKey, accessTT
 	}
 
 	pub := privateKey.Public().(ed25519.PublicKey)
-	return &Ed25519TokenIssuer{
+	ti := &Ed25519TokenIssuer{
+		issuer:     TokenIssuerName,
+		audience:   TokenAudienceName,
 		keyID:      keyID,
 		privateKey: privateKey,
 		publicKeys: map[string]ed25519.PublicKey{keyID: pub},
 		accessTTL:  accessTTL,
-	}, nil
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(ti)
+		}
+	}
+	if ti.issuer == "" {
+		return nil, errors.New("jwt issuer is required")
+	}
+	if ti.audience == "" {
+		return nil, errors.New("jwt audience is required")
+	}
+	return ti, nil
 }
 
 // ParseEd25519PrivateKey accepts either a PEM-encoded PKCS#8 Ed25519 key
@@ -112,9 +142,9 @@ func (i *Ed25519TokenIssuer) IssueAccessToken(identity domain.Identity, now time
 		Email: identity.Email,
 		Roles: roles,
 		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    TokenIssuerName,
+			Issuer:    i.issuer,
 			Subject:   identity.ID.String(),
-			Audience:  jwt.ClaimStrings{TokenAudienceName},
+			Audience:  jwt.ClaimStrings{i.audience},
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(expiresAt),
 			ID:        uuid.NewString(),
@@ -147,8 +177,8 @@ func (i *Ed25519TokenIssuer) VerifyAccessToken(tokenString string) (domain.Claim
 			}
 			return pub, nil
 		},
-		jwt.WithIssuer(TokenIssuerName),
-		jwt.WithAudience(TokenAudienceName),
+		jwt.WithIssuer(i.issuer),
+		jwt.WithAudience(i.audience),
 		jwt.WithValidMethods([]string{jwt.SigningMethodEdDSA.Alg()}),
 	)
 	if err != nil || !token.Valid {

@@ -39,3 +39,29 @@ Chronological record of completed slices, refactors, verification results, and m
 
 - Wired `make test-integration` in `Makefile` to run `go test -race -count=1 -tags=integration ./...` via `../rivendell-forge-docs/infra/run-with-test-infra.sh` against the RAM-backed `tmpfs` test stack (`127.0.0.1:5433` Postgres + `127.0.0.1:4223` NATS JetStream).
 - Verified `make test-integration` passes cleanly in isolation (`internal/integration` `1.38s`) and coexists safely alongside the running dev Compose stack without touching dev data.
+
+---
+
+## 2026-12-19 — Slice 5.2: Externalized YAML Configuration & `*_FILE` Secrets
+
+### Summary of Changes
+- **Baseline YAML & Container (`config/default.yaml`, `Containerfile`, `go.mod`):**
+  - Added `gopkg.in/yaml.v3` and checked-in non-secret `config/default.yaml` (`server`, `database`, `nats`, `outbox`, `auth`, `logging`, `bootstrap`), baked into `/etc/forge/default.yaml` in the distroless `Containerfile`.
+- **Dedicated `internal/config` Package (SRP + DIP):**
+  - `schema.go` (205 LOC): Typed structs, strict YAML `Duration` decoding, `LoggingConfig.SlogLevel()`, and secret-redacting `Config.LogValue()` / `Config.String()`. Secret fields are excluded from YAML structs so `KnownFields(true)` rejects accidental plaintext secrets in YAML files.
+  - `loader.go` (151 LOC): Strict disk-only lookup (`/etc/forge/default.yaml` → `./config/default.yaml`), `KnownFields(true)` + single-document YAML decoding, `CONFIG_FILE` overlay, and secret-free `LoadHealthcheckPort()`.
+  - `env.go` (139 LOC): Strict layer-3 operational/secret env var overrides and trimmed layer-4 `*_FILE` secret readers (`DATABASE_PASSWORD_FILE`, `JWT_SIGNING_PRIVATE_KEY_FILE`, `BOOTSTRAP_STEWARD_PASSWORD_FILE`).
+  - `validate.go` (202 LOC): Bounds/allowlist validation, percent-encoded Postgres DSN assembly (`DATABASE_URL` takes precedence over `database.*` + `DATABASE_PASSWORD[_FILE]`), fail-fast missing DB/JWT secrets (opt-in `ALLOW_EPHEMERAL_JWT_KEY=true`), and fail-fast partial bootstrap steward config.
+  - Unit tests split cleanly by responsibility (`helpers_test.go`, `loader_test.go`, `env_test.go`, `validate_test.go`, `schema_test.go`) achieving **100.0%** statement coverage across `internal/config`.
+- **Adapter & Entrypoint Wiring:**
+  - `internal/adapter/crypto/jwt.go`: Added `WithIssuer` / `WithAudience` options on `NewEd25519TokenIssuer` (+ unit test).
+  - `internal/adapter/postgres/outbox_relay.go`: Added `WithPublishTimeout`, `WithBaseBackoff`, `WithMaxBackoff` options (+ unit test).
+  - `internal/adapter/nats/publisher.go`: Added `NewPublisherWithStream`.
+  - `cmd/identity/main.go` & `cmd/identity/config.go`: Wired `config.LoadHealthcheckPort()`, `config.Load()`, `slog` level, `buildPoolConfig` (`database.max_connections` unless `pool_max_conns` is in DSN), NATS stream name, JWT issuer/audience, all 5 Outbox relay knobs, and all 5 HTTP server/shutdown timeouts.
+  - Removed hardcoded `identity_dev_pass` fallback from `internal/integration/identity_integration_test.go` and updated `README.md`.
+
+### Metrics & Verification
+- **Statement coverage (`make coverage`):** **82.8%** whole-repo (`internal/` + `cmd/`, up from 80.04%; **100.0%** in `internal/config`).
+- **Unit & vet:** `make vet` clean; `make test` (`-race`) all packages green.
+- **Integration (Vault-free):** `make test-integration` green against ephemeral `infra/compose.test.yml` (`internal/integration` `1.39s`).
+- **Container & OpenBao smoke test:** `make build-image` built `localhost/rivendell-forge-identity:local`; booted via `../rivendell-forge-docs/infra/up.sh --reset identity` with OpenBao-rendered `tmpfs` secrets; verified `--healthcheck`, `/readyz`, `/.well-known/jwks.json`, redacted startup logs, steward login, and identical Ed25519 JWKS + valid pre-restart access token on `/v1/auth/me` across `./up.sh --no-build identity` restart.

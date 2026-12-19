@@ -288,4 +288,21 @@ func TestOutboxRelay_RunNotifyTickerAndErrorPaths(t *testing.T) {
 	if _, err := rFailErr.ProcessBatch(context.Background()); err == nil {
 		t.Fatal("expected MarkFailed error")
 	}
+
+	// Custom timing options apply cleanly
+	custom := newOutboxRelayWithStore(
+		&fakeOutboxStore{},
+		&fakeRawPublisher{},
+		nil,
+		WithPollInterval(500*time.Millisecond),
+		WithBatchSize(25),
+		WithPublishTimeout(3*time.Second),
+		WithBaseBackoff(2*time.Second),
+		WithMaxBackoff(45*time.Second),
+	)
+	if custom.pollInterval != 500*time.Millisecond || custom.batchSize != 25 ||
+		custom.publishTimeout != 3*time.Second || custom.baseBackoff != 2*time.Second ||
+		custom.maxBackoff != 45*time.Second {
+		t.Fatalf("unexpected custom relay options: %+v", custom)
+	}
 }

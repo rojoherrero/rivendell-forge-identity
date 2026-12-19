@@ -3,6 +3,7 @@ package nats
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
@@ -19,18 +20,27 @@ type Publisher struct {
 }
 
 func NewPublisher(ctx context.Context, nc *nats.Conn) (*Publisher, error) {
+	return NewPublisherWithStream(ctx, nc, StreamName)
+}
+
+func NewPublisherWithStream(ctx context.Context, nc *nats.Conn, streamName string) (*Publisher, error) {
+	streamName = strings.TrimSpace(streamName)
+	if streamName == "" {
+		streamName = StreamName
+	}
+
 	js, err := jetstream.New(nc)
 	if err != nil {
 		return nil, fmt.Errorf("create jetstream context: %w", err)
 	}
 
 	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:     StreamName,
+		Name:     streamName,
 		Subjects: []string{"forge.identity.v1.>"},
 		Storage:  jetstream.FileStorage,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("ensure jetstream stream %s: %w", StreamName, err)
+		return nil, fmt.Errorf("ensure jetstream stream %s: %w", streamName, err)
 	}
 
 	return &Publisher{js: js}, nil

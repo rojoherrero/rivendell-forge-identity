@@ -11,8 +11,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	natsgo "github.com/nats-io/nats.go"
@@ -21,21 +21,38 @@ import (
 	natsadapter "github.com/rojoherrero/rivendell-forge-identity/internal/adapter/nats"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/adapter/postgres"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/app"
+	"github.com/rojoherrero/rivendell-forge-identity/internal/config"
 )
 
 func main() {
 	healthcheck := flag.Bool("healthcheck", false, "run HTTP liveness check against local /healthz and exit")
 	flag.Parse()
 
-	cfg := loadConfig()
 	if *healthcheck {
-		os.Exit(runHealthcheck(cfg.Port))
+		port, err := config.LoadHealthcheckPort()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "load healthcheck port: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(runHealthcheck(port))
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		os.Exit(1)
+	}
+
+	logLevel, err := cfg.Logging.SlogLevel()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "parse log level: %v\n", err)
+		os.Exit(1)
 	}
 
 	var logOutput io.Writer = os.Stdout
 	var logCloser io.Closer
-	if cfg.LogDir != "" {
-		fileWriter, err := newDailyFileWriter(cfg.LogDir, "identity")
+	if cfg.Logging.Dir != "" {
+		fileWriter, err := newDailyFileWriter(cfg.Logging.Dir, "identity")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "init daily file logger: %v\n", err)
 			os.Exit(1)
@@ -47,8 +64,9 @@ func main() {
 		defer logCloser.Close()
 	}
 
-	logger := slog.New(slog.NewJSONHandler(logOutput, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(slog.NewJSONHandler(logOutput, &slog.HandlerOptions{Level: logLevel}))
 	slog.SetDefault(logger)
+	logger.Info("configuration loaded", "config", cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -59,8 +77,12 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, cfg config, logger *slog.Logger) error {
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	poolCfg, err := buildPoolConfig(cfg.Database.URL, cfg.Database.MaxConnections)
+	if err != nil {
+		return err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return fmt.Errorf("create postgres pool: %w", err)
 	}
@@ -72,35 +94,41 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	if err := postgres.RunMigrations(ctx, pool); err != nil {
 		return fmt.Errorf("run migrations: %w", err)
 	}
-	logger.Info("postgres connected and migrations applied")
+	logger.Info("postgres connected and migrations applied", "max_connections", poolCfg.MaxConns)
 
-	nc, err := natsgo.Connect(cfg.NatsURL, natsgo.Name("rivendell-forge-identity"))
+	nc, err := natsgo.Connect(cfg.NATS.URL, natsgo.Name("rivendell-forge-identity"))
 	if err != nil {
 		return fmt.Errorf("connect nats: %w", err)
 	}
 	defer nc.Close()
 
-	publisher, err := natsadapter.NewPublisher(ctx, nc)
+	publisher, err := natsadapter.NewPublisherWithStream(ctx, nc, cfg.NATS.StreamName)
 	if err != nil {
 		return fmt.Errorf("init nats jetstream publisher: %w", err)
 	}
-	logger.Info("nats jetstream connected", "stream", natsadapter.StreamName)
+	logger.Info("nats jetstream connected", "stream", cfg.NATS.StreamName)
 
 	var privKey ed25519.PrivateKey
-	if cfg.JWTSigningPrivateKey != "" {
-		privKey, err = crypto.ParseEd25519PrivateKey(cfg.JWTSigningPrivateKey)
+	if cfg.Auth.JWTSigningPrivateKey != "" {
+		privKey, err = crypto.ParseEd25519PrivateKey(cfg.Auth.JWTSigningPrivateKey)
 		if err != nil {
-			return fmt.Errorf("parse JWT_SIGNING_PRIVATE_KEY: %w", err)
+			return fmt.Errorf("parse JWT signing private key: %w", err)
 		}
 	} else {
 		privKey, err = crypto.GenerateEd25519PrivateKey()
 		if err != nil {
 			return err
 		}
-		logger.Warn("JWT_SIGNING_PRIVATE_KEY not set; using ephemeral Ed25519 key (dev only)")
+		logger.Warn("JWT signing key not set; using ephemeral Ed25519 key (ALLOW_EPHEMERAL_JWT_KEY=true)")
 	}
 
-	issuer, err := crypto.NewEd25519TokenIssuer(cfg.JWTKeyID, privKey, cfg.AccessTokenTTL)
+	issuer, err := crypto.NewEd25519TokenIssuer(
+		cfg.Auth.KeyID,
+		privKey,
+		cfg.Auth.AccessTokenTTL.Std(),
+		crypto.WithIssuer(cfg.Auth.Issuer),
+		crypto.WithAudience(cfg.Auth.Audience),
+	)
 	if err != nil {
 		return fmt.Errorf("init token issuer: %w", err)
 	}
@@ -111,12 +139,22 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	identityRepo := postgres.NewIdentityRepo(pool)
 	refreshTokenRepo := postgres.NewRefreshTokenRepo(pool)
 
-	authSvc := app.NewAuthService(uow, identityRepo, refreshTokenRepo, hasher, issuer, app.SystemClock{}, cfg.RefreshTokenTTL)
+	authSvc := app.NewAuthService(uow, identityRepo, refreshTokenRepo, hasher, issuer, app.SystemClock{}, cfg.Auth.RefreshTokenTTL.Std())
 	identitySvc := app.NewIdentityService(uow, identityRepo, hasher, app.SystemClock{})
 
 	relayCtx, cancelRelay := context.WithCancel(context.Background())
 	relayDone := make(chan struct{})
-	relay := postgres.NewOutboxRelay(pool, publisher, logger, postgres.WithNotifyChannel(outboxNotify))
+	relay := postgres.NewOutboxRelay(
+		pool,
+		publisher,
+		logger,
+		postgres.WithNotifyChannel(outboxNotify),
+		postgres.WithPollInterval(cfg.Outbox.PollInterval.Std()),
+		postgres.WithBatchSize(cfg.Outbox.BatchSize),
+		postgres.WithPublishTimeout(cfg.Outbox.PublishTimeout.Std()),
+		postgres.WithBaseBackoff(cfg.Outbox.BaseBackoff.Std()),
+		postgres.WithMaxBackoff(cfg.Outbox.MaxBackoff.Std()),
+	)
 	go func() {
 		defer close(relayDone)
 		relay.Run(relayCtx)
@@ -126,13 +164,13 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 		<-relayDone
 	}()
 
-	if cfg.BootstrapStewardEmail != "" && cfg.BootstrapStewardPass != "" {
-		created, err := identitySvc.BootstrapSteward(ctx, cfg.BootstrapStewardEmail, cfg.BootstrapStewardName, cfg.BootstrapStewardPass)
+	if cfg.Bootstrap.StewardEmail != "" && cfg.Bootstrap.StewardPassword != "" {
+		created, err := identitySvc.BootstrapSteward(ctx, cfg.Bootstrap.StewardEmail, cfg.Bootstrap.StewardName, cfg.Bootstrap.StewardPassword)
 		if err != nil {
 			return fmt.Errorf("bootstrap initial steward: %w", err)
 		}
 		if created {
-			logger.Info("seeded initial steward account", "email", cfg.BootstrapStewardEmail)
+			logger.Info("seeded initial steward account", "email", cfg.Bootstrap.StewardEmail)
 		}
 	}
 
@@ -148,12 +186,12 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 
 	httpSrv := httpadapter.NewServer(authSvc, identitySvc, readyCheck, logger)
 	srv := &http.Server{
-		Addr:              ":" + cfg.Port,
+		Addr:              ":" + strconv.Itoa(cfg.Server.Port),
 		Handler:           httpSrv.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout.Std(),
+		ReadTimeout:       cfg.Server.ReadTimeout.Std(),
+		WriteTimeout:      cfg.Server.WriteTimeout.Std(),
+		IdleTimeout:       cfg.Server.IdleTimeout.Std(),
 	}
 
 	errCh := make(chan error, 1)
@@ -168,7 +206,7 @@ func run(ctx context.Context, cfg config, logger *slog.Logger) error {
 	select {
 	case <-ctx.Done():
 		logger.Info("shutting down http server")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout.Std())
 		defer cancel()
 		return srv.Shutdown(shutdownCtx)
 	case err := <-errCh:

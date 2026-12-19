@@ -13,6 +13,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /out/identity /identity
+COPY --from=builder /src/config/default.yaml /etc/forge/default.yaml
 
 EXPOSE 8081
 USER nonroot:nonroot

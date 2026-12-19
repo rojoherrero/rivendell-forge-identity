@@ -40,8 +40,10 @@ flowchart LR
    ```bash
    podman-compose -f ../rivendell-forge-docs/infra/compose.yml up -d postgres nats
    ```
-2. Run the service natively:
+2. Run the service natively (defaults load from `config/default.yaml`; secrets are supplied via env vars or `*_FILE` per [ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0011-config-and-secrets-vault.md)):
    ```bash
+   DATABASE_PASSWORD=<identity_db_password> \
+   ALLOW_EPHEMERAL_JWT_KEY=true \
    BOOTSTRAP_STEWARD_EMAIL=elrond@rivendell.elf \
    BOOTSTRAP_STEWARD_PASSWORD=mithril-steward-secret \
    go run ./cmd/identity

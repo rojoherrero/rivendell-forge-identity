@@ -48,6 +48,30 @@ func WithBatchSize(n int32) OutboxRelayOption {
 	}
 }
 
+func WithPublishTimeout(d time.Duration) OutboxRelayOption {
+	return func(r *OutboxRelay) {
+		if d > 0 {
+			r.publishTimeout = d
+		}
+	}
+}
+
+func WithBaseBackoff(d time.Duration) OutboxRelayOption {
+	return func(r *OutboxRelay) {
+		if d > 0 {
+			r.baseBackoff = d
+		}
+	}
+}
+
+func WithMaxBackoff(d time.Duration) OutboxRelayOption {
+	return func(r *OutboxRelay) {
+		if d > 0 {
+			r.maxBackoff = d
+		}
+	}
+}
+
 func WithNotifyChannel(ch <-chan struct{}) OutboxRelayOption {
 	return func(r *OutboxRelay) {
 		r.notifyCh = ch
