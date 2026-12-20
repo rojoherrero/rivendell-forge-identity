@@ -28,6 +28,9 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 		{"JWT_SIGNING_PRIVATE_KEY", &cfg.Auth.JWTSigningPrivateKey},
 		{"LOG_DIR", &cfg.Logging.Dir},
 		{"LOG_LEVEL", &cfg.Logging.Level},
+		{"OTEL_SERVICE_NAME", &cfg.Observability.ServiceName},
+		{"OTEL_EXPORTER_OTLP_ENDPOINT", &cfg.Observability.OTLPEndpoint},
+		{"OTEL_TRACES_SAMPLER", &cfg.Observability.Sampler},
 		{"BOOTSTRAP_STEWARD_EMAIL", &cfg.Bootstrap.StewardEmail},
 		{"BOOTSTRAP_STEWARD_NAME", &cfg.Bootstrap.StewardName},
 		{"BOOTSTRAP_STEWARD_PASSWORD", &cfg.Bootstrap.StewardPassword},
@@ -45,6 +48,7 @@ func applyEnvOverrides(cfg *Config, getenv func(string) string) error {
 		overrideDuration(getenv, "ACCESS_TOKEN_TTL", &cfg.Auth.AccessTokenTTL),
 		overrideDuration(getenv, "REFRESH_TOKEN_TTL", &cfg.Auth.RefreshTokenTTL),
 		overrideBool(getenv, "ALLOW_EPHEMERAL_JWT_KEY", &cfg.Auth.AllowEphemeralJWTKey),
+		overrideFloat64(getenv, "OTEL_TRACES_SAMPLER_ARG", &cfg.Observability.SamplerArg),
 	}
 	for _, err := range checks {
 		if err != nil {
@@ -135,5 +139,18 @@ func overrideBool(getenv func(string) string, key string, dst *bool) error {
 		return fmt.Errorf("invalid %s %q: %w", key, raw, err)
 	}
 	*dst = b
+	return nil
+}
+
+func overrideFloat64(getenv func(string) string, key string, dst *float64) error {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return nil
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: %w", key, raw, err)
+	}
+	*dst = v
 	return nil
 }

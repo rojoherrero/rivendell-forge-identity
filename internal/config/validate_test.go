@@ -53,6 +53,18 @@ func TestValidationBoundsAndFailFastRules(t *testing.T) {
 
 		// Logging & Bootstrap
 		{"invalid logging.level", "", map[string]string{"LOG_LEVEL": "verbose", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "logging.level"},
+
+		// Observability
+		{"empty observability.service_name", "observability:\n  service_name: \"\"\n", map[string]string{"DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "observability.service_name"},
+		{"invalid observability.sampler", "", map[string]string{"OTEL_TRACES_SAMPLER": "random_sampler", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "observability.sampler"},
+		{"observability.sampler_arg below 0", "", map[string]string{"OTEL_TRACES_SAMPLER_ARG": "-0.1", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "observability.sampler_arg"},
+		{"observability.sampler_arg above 1", "", map[string]string{"OTEL_TRACES_SAMPLER_ARG": "1.5", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "observability.sampler_arg"},
+		{"observability.sampler_arg NaN", "", map[string]string{"OTEL_TRACES_SAMPLER_ARG": "NaN", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "observability.sampler_arg"},
+		{"observability.sampler_arg Inf", "", map[string]string{"OTEL_TRACES_SAMPLER_ARG": "+Inf", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "observability.sampler_arg"},
+		{"unparseable observability.otlp_endpoint", "", map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "://bad-url", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "invalid observability.otlp_endpoint"},
+		{"invalid observability.otlp_endpoint scheme", "", map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "grpc://jaeger:4317", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "http:// or https://"},
+		{"missing observability.otlp_endpoint host", "", map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http:///v1/traces", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "http:// or https://"},
+
 		{"bootstrap email without password", "", map[string]string{"DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true", "BOOTSTRAP_STEWARD_EMAIL": "elrond@rivendell.elf"}, "without a steward password"},
 		{"bootstrap password without email", "", map[string]string{"DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true", "BOOTSTRAP_STEWARD_PASSWORD": "pw"}, "without bootstrap.steward_email"},
 		{"bootstrap email+password with empty name", "bootstrap:\n  steward_email: a@b.com\n  steward_name: \"\"\n", map[string]string{"DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true", "BOOTSTRAP_STEWARD_PASSWORD": "pw"}, "bootstrap.steward_name"},

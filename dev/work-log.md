@@ -65,3 +65,27 @@ Chronological record of completed slices, refactors, verification results, and m
 - **Unit & vet:** `make vet` clean; `make test` (`-race`) all packages green.
 - **Integration (Vault-free):** `make test-integration` green against ephemeral `infra/compose.test.yml` (`internal/integration` `1.39s`).
 - **Container & OpenBao smoke test:** `make build-image` built `localhost/rivendell-forge-identity:local`; booted via `../rivendell-forge-docs/infra/up.sh --reset identity` with OpenBao-rendered `tmpfs` secrets; verified `--healthcheck`, `/readyz`, `/.well-known/jwks.json`, redacted startup logs, steward login, and identical Ed25519 JWKS + valid pre-restart access token on `/v1/auth/me` across `./up.sh --no-build identity` restart.
+
+---
+
+## 2026-12-20 — Slice 6.2: OpenTelemetry Distributed Tracing & OTLP Structured Logs
+
+### Summary of Changes
+- **Configuration (`config/default.yaml`, `internal/config/`):**
+  - Added `observability:` block (`service_name: rivendell-forge-identity`, `otlp_endpoint: ""`, `sampler: parentbased_always_on`, `sampler_arg: 1.0`) to `config/default.yaml` and `ObservabilityConfig` to `schema.go` (including non-secret startup log summary).
+  - Added Layer-3 env overrides (`OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`) in `env.go` and strict sampler/range/URL validation in `validate.go` (+ unit tests).
+- **Observability Package (`internal/observability/`, `go.mod`):**
+  - Added OpenTelemetry Go v1.48.0 dependencies (`otel`, `sdk`, `otlptracehttp`, `otlploghttp`, `sdk/log`, `otelslog`).
+  - Implemented `tracer.go` (global W3C `TraceContext` + `Baggage`, silent `noop.NewTracerProvider()` when `otlp_endpoint == ""`, batched OTLP/HTTP Protobuf `<endpoint>/v1/traces` + 6-sampler factory), `logs.go` (OTLP/HTTP Protobuf `<endpoint>/v1/logs` via `otelslog`), `propagation.go` (`CaptureTraceContext`, `ExtractTraceContext`, `InjectTraceHeaders`), and `log_handler.go` (`TraceLogHandler` injecting top-level `trace_id`/`span_id` on active spans + `MultiHandler` teeing local JSONL and OTLP logs), with unit tests in `observability_test.go` and `logs_test.go`.
+- **Adapter Instrumentation & Wiring (Zero OTel Imports in `internal/domain/` or `internal/app/`):**
+  - `internal/adapter/http/{tracing.go,middleware.go,server.go,tracing_test.go}`: Extracted W3C headers, excluded `/healthz` and `/readyz`, recorded `http.request.method`, `url.path`/`http.route`, `http.response.status_code`, `forge.request_id`, and `5xx` errors; ordered `withRequestID` → `withTracing` → `withRequestLogging` → `withRecovery`.
+  - `internal/adapter/postgres/migrations/00003_outbox_trace_context.sql`, `queries/outbox.sql`, `sqlcgen/`, `outbox_repo.go`, `outbox_relay.go`: Persisted `traceparent`/`tracestate` on `outbox_events` at enqueue and emitted `PRODUCER` spans (`<subject> publish`) in the relay.
+  - `internal/adapter/nats/publisher.go`: Injected lowercase W3C `traceparent`/`tracestate` headers alongside `Nats-Msg-Id` (omitting empty keys).
+  - `cmd/identity/main.go`: Wired `InitTracing`, `InitLogging`, `TraceLogHandler` + `MultiHandler`, and graceful shutdown flush.
+
+### Metrics & Verification
+- **Vet & unit tests:** `make vet` clean; `make test` (`-race`) all packages green.
+- **Statement coverage (`make coverage`):** **83.7%** whole-repo (`internal/` + `cmd/`, up from 82.8%).
+- **Max modified/new non-test file:** **246 LOC** (≤ 350 LOC; zero OTel imports in `internal/domain/` or `internal/app/`).
+- **Integration (Vault-free & LGTM-free):** `make test-integration` (`go test -race -count=1 -tags=integration ./...`) all packages green against ephemeral `infra/compose.test.yml`.
+- **Full-stack E2E (`infra/up.sh --observability` & default no-op):** Verified unified Tempo trace (`rivendell-forge-gateway` → `rivendell-forge-identity` HTTP + Outbox `PRODUCER` → `rivendell-forge-smiths`), correlated Loki OTLP logs, matching `trace_id`/`span_id` in `infra/logs/identity-2026-12-20.log`, `lgtm_data` restart persistence, and zero OTLP errors in default no-op mode.

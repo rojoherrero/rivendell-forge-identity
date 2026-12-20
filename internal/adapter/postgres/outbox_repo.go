@@ -12,6 +12,7 @@ import (
 	natsadapter "github.com/rojoherrero/rivendell-forge-identity/internal/adapter/nats"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/adapter/postgres/sqlcgen"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/domain"
+	"github.com/rojoherrero/rivendell-forge-identity/internal/observability"
 )
 
 type outboxRecord struct {
@@ -20,6 +21,8 @@ type outboxRecord struct {
 	Subject       string
 	CorrelationID string
 	Payload       []byte
+	Traceparent   string
+	Tracestate    string
 	Attempts      int32
 }
 
@@ -66,11 +69,14 @@ func (w *outboxEventWriter) insert(ctx context.Context, enc natsadapter.EncodedE
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
+	traceparent, tracestate := observability.CaptureTraceContext(ctx)
 	if err := w.q.InsertOutboxEvent(ctx, sqlcgen.InsertOutboxEventParams{
 		EventID:       enc.EventID,
 		Subject:       enc.Subject,
 		CorrelationID: enc.CorrelationID,
 		Payload:       enc.Payload,
+		Traceparent:   traceparent,
+		Tracestate:    tracestate,
 		CreatedAt:     createdAt,
 	}); err != nil {
 		return fmt.Errorf("insert outbox event %s: %w", enc.Subject, err)
@@ -140,6 +146,8 @@ func (s *pgOutboxStore) WithPendingBatch(
 			Subject:       r.Subject,
 			CorrelationID: r.CorrelationID,
 			Payload:       r.Payload,
+			Traceparent:   r.Traceparent,
+			Tracestate:    r.Tracestate,
 			Attempts:      r.Attempts,
 		}
 	}

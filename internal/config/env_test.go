@@ -24,6 +24,11 @@ nats:
 logging:
   dir: /overlay/logs
   level: warn
+observability:
+  service_name: overlay-identity
+  otlp_endpoint: http://overlay-jaeger:4318
+  sampler: always_off
+  sampler_arg: 0.25
 `
 	files := map[string]string{
 		"/etc/forge/default.yaml": defaultContent,
@@ -54,6 +59,10 @@ logging:
 		"REFRESH_TOKEN_TTL":               "24h",
 		"LOG_DIR":                         "/env/logs",
 		"LOG_LEVEL":                       "debug",
+		"OTEL_SERVICE_NAME":               "env-identity",
+		"OTEL_EXPORTER_OTLP_ENDPOINT":     "http://jaeger:4318",
+		"OTEL_TRACES_SAMPLER":             "parentbased_traceidratio",
+		"OTEL_TRACES_SAMPLER_ARG":         "0.5",
 		"BOOTSTRAP_STEWARD_EMAIL":         "galadriel@rivendell.elf",
 		"BOOTSTRAP_STEWARD_NAME":          "Galadriel",
 		"BOOTSTRAP_STEWARD_PASSWORD":      "from-env-steward-pass",
@@ -94,6 +103,12 @@ logging:
 	lvl, err := cfg.Logging.SlogLevel()
 	if err != nil || lvl != slog.LevelDebug || cfg.Logging.Dir != "/env/logs" {
 		t.Fatalf("unexpected logging overrides: %+v (err=%v)", cfg.Logging, err)
+	}
+	if cfg.Observability.ServiceName != "env-identity" ||
+		cfg.Observability.OTLPEndpoint != "http://jaeger:4318" ||
+		cfg.Observability.Sampler != "parentbased_traceidratio" ||
+		cfg.Observability.SamplerArg != 0.5 {
+		t.Fatalf("unexpected observability overrides: %+v", cfg.Observability)
 	}
 }
 
@@ -145,6 +160,7 @@ func TestEnvAndSecretFileParseErrors(t *testing.T) {
 		{"invalid ACCESS_TOKEN_TTL", map[string]string{"ACCESS_TOKEN_TTL": "invalid-dur", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "invalid ACCESS_TOKEN_TTL"},
 		{"invalid REFRESH_TOKEN_TTL", map[string]string{"REFRESH_TOKEN_TTL": "7d", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "invalid REFRESH_TOKEN_TTL"},
 		{"invalid ALLOW_EPHEMERAL_JWT_KEY", map[string]string{"ALLOW_EPHEMERAL_JWT_KEY": "maybe", "DATABASE_PASSWORD": "s"}, "invalid ALLOW_EPHEMERAL_JWT_KEY"},
+		{"invalid OTEL_TRACES_SAMPLER_ARG", map[string]string{"OTEL_TRACES_SAMPLER_ARG": "not-a-float", "DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "invalid OTEL_TRACES_SAMPLER_ARG"},
 		{"missing DATABASE_PASSWORD_FILE", map[string]string{"DATABASE_PASSWORD_FILE": "/secrets/missing", "ALLOW_EPHEMERAL_JWT_KEY": "true"}, "DATABASE_PASSWORD_FILE"},
 		{"empty JWT_SIGNING_PRIVATE_KEY_FILE", map[string]string{"DATABASE_PASSWORD": "s", "JWT_SIGNING_PRIVATE_KEY_FILE": "/secrets/empty"}, "is empty"},
 		{"empty BOOTSTRAP_STEWARD_PASSWORD_FILE", map[string]string{"DATABASE_PASSWORD": "s", "ALLOW_EPHEMERAL_JWT_KEY": "true", "BOOTSTRAP_STEWARD_PASSWORD_FILE": "/secrets/empty"}, "is empty"},

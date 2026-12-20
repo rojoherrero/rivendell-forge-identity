@@ -1,12 +1,12 @@
 -- name: InsertOutboxEvent :exec
 INSERT INTO outbox_events (
-    event_id, subject, correlation_id, payload, created_at, next_attempt_at
+    event_id, subject, correlation_id, payload, traceparent, tracestate, created_at, next_attempt_at
 ) VALUES (
-    $1, $2, $3, $4, $5, $5
+    $1, $2, $3, $4, $5, $6, $7, $7
 );
 
 -- name: ClaimPendingOutboxEvents :many
-SELECT id, event_id, subject, correlation_id, payload, created_at, attempts
+SELECT id, event_id, subject, correlation_id, payload, traceparent, tracestate, created_at, attempts
 FROM outbox_events
 WHERE published_at IS NULL
   AND next_attempt_at <= $1

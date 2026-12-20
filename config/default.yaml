@@ -41,6 +41,12 @@ logging:
   dir: ""
   level: info
 
+observability:
+  service_name: rivendell-forge-identity
+  otlp_endpoint: ""
+  sampler: parentbased_always_on
+  sampler_arg: 1.0
+
 bootstrap:
   steward_email: ""
   steward_name: Elrond

@@ -11,6 +11,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/adapter/postgres/sqlcgen"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/domain"
+	"github.com/rojoherrero/rivendell-forge-identity/internal/observability"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 type stubQuerier struct {
@@ -343,4 +348,50 @@ func TestRefreshTokenRepoOutboxWriterAndUnitOfWorkOptions(t *testing.T) {
 	_ = NewIdentityRepo(nil)
 	_ = NewRefreshTokenRepo(nil)
 	_ = NewOutboxRelay(nil, nil, nil, WithPollInterval(time.Second), WithBatchSize(10), WithNotifyChannel(ch))
+}
+
+func TestOutboxEventWriterCapturesW3CTraceContext(t *testing.T) {
+	prevTP := otel.GetTracerProvider()
+	prevProp := otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetTextMapPropagator(prevProp)
+	})
+
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+
+	parentCtx := observability.ExtractTraceContext(
+		context.Background(),
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"forge=smiths",
+	)
+	spanCtx, span := otel.Tracer(observability.TracerName).Start(parentCtx, "http-create-identity")
+	defer span.End()
+
+	q := &stubQuerier{}
+	writer := &outboxEventWriter{q: q}
+	if err := writer.PublishIdentityCreated(spanCtx, domain.IdentityCreatedEvent{
+		Meta:       domain.EventMeta{EventID: uuid.New(), Producer: domain.ServiceProducerName, CorrelationID: "corr-trace"},
+		IdentityID: uuid.New(),
+		Email:      "celebrimbor@rivendell.elf",
+		Roles:      []domain.Role{domain.RoleSmith},
+	}); err != nil {
+		t.Fatalf("PublishIdentityCreated failed: %v", err)
+	}
+
+	if len(q.insertedOutboxParams) != 1 {
+		t.Fatalf("expected 1 outbox insert, got %d", len(q.insertedOutboxParams))
+	}
+	got := q.insertedOutboxParams[0]
+	wantTP := "00-4bf92f3577b34da6a3ce929d0e0e4736-" + span.SpanContext().SpanID().String() + "-01"
+	if got.Traceparent != wantTP || got.Tracestate != "forge=smiths" {
+		t.Fatalf("unexpected captured outbox trace context: tp=%q ts=%q (want tp=%q)", got.Traceparent, got.Tracestate, wantTP)
+	}
 }

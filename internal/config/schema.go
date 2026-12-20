@@ -46,13 +46,14 @@ func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
 // Secret fields are intentionally excluded from YAML decoding so KnownFields(true)
 // rejects accidental plaintext secrets in YAML files.
 type Config struct {
-	Server    ServerConfig    `yaml:"server"`
-	Database  DatabaseConfig  `yaml:"database"`
-	NATS      NATSConfig      `yaml:"nats"`
-	Outbox    OutboxConfig    `yaml:"outbox"`
-	Auth      AuthConfig      `yaml:"auth"`
-	Logging   LoggingConfig   `yaml:"logging"`
-	Bootstrap BootstrapConfig `yaml:"bootstrap"`
+	Server        ServerConfig        `yaml:"server"`
+	Database      DatabaseConfig      `yaml:"database"`
+	NATS          NATSConfig          `yaml:"nats"`
+	Outbox        OutboxConfig        `yaml:"outbox"`
+	Auth          AuthConfig          `yaml:"auth"`
+	Logging       LoggingConfig       `yaml:"logging"`
+	Observability ObservabilityConfig `yaml:"observability"`
+	Bootstrap     BootstrapConfig     `yaml:"bootstrap"`
 }
 
 type ServerConfig struct {
@@ -106,6 +107,13 @@ type AuthConfig struct {
 type LoggingConfig struct {
 	Dir   string `yaml:"dir"`
 	Level string `yaml:"level"`
+}
+
+type ObservabilityConfig struct {
+	ServiceName  string  `yaml:"service_name"`
+	OTLPEndpoint string  `yaml:"otlp_endpoint"`
+	Sampler      string  `yaml:"sampler"`
+	SamplerArg   float64 `yaml:"sampler_arg"`
 }
 
 // SlogLevel parses LoggingConfig.Level into a slog.Level.
@@ -176,6 +184,12 @@ func (c Config) LogValue() slog.Value {
 			slog.String("dir", c.Logging.Dir),
 			slog.String("level", c.Logging.Level),
 		),
+		slog.Group("observability",
+			slog.String("service_name", c.Observability.ServiceName),
+			slog.String("otlp_endpoint", formatOTLPEndpointForLog(c.Observability.OTLPEndpoint)),
+			slog.String("sampler", c.Observability.Sampler),
+			slog.Float64("sampler_arg", c.Observability.SamplerArg),
+		),
 		slog.Group("bootstrap",
 			slog.String("steward_email", c.Bootstrap.StewardEmail),
 			slog.String("steward_name", c.Bootstrap.StewardName),
@@ -187,14 +201,22 @@ func (c Config) LogValue() slog.Value {
 // String implements fmt.Stringer with all secret fields redacted.
 func (c Config) String() string {
 	return fmt.Sprintf(
-		"Config{server.port=%d db=%s:%d/%s?sslmode=%s(max_conns=%d,url=%s) nats=%s(%s) auth.kid=%s(key=%s,ephemeral=%t) log=%s(%s) bootstrap.email=%s(pass=%s)}",
+		"Config{server.port=%d db=%s:%d/%s?sslmode=%s(max_conns=%d,url=%s) nats=%s(%s) auth.kid=%s(key=%s,ephemeral=%t) log=%s(%s) obs=%s(otlp=%s,sampler=%s,arg=%g) bootstrap.email=%s(pass=%s)}",
 		c.Server.Port,
 		c.Database.Host, c.Database.Port, c.Database.Name, c.Database.SSLMode, c.Database.MaxConnections, redactIfSet(c.Database.URL),
 		c.NATS.URL, c.NATS.StreamName,
 		c.Auth.KeyID, redactIfSet(c.Auth.JWTSigningPrivateKey), c.Auth.AllowEphemeralJWTKey,
 		c.Logging.Level, c.Logging.Dir,
+		c.Observability.ServiceName, formatOTLPEndpointForLog(c.Observability.OTLPEndpoint), c.Observability.Sampler, c.Observability.SamplerArg,
 		c.Bootstrap.StewardEmail, redactIfSet(c.Bootstrap.StewardPassword),
 	)
+}
+
+func formatOTLPEndpointForLog(endpoint string) string {
+	if strings.TrimSpace(endpoint) == "" {
+		return "disabled"
+	}
+	return endpoint
 }
 
 func redactIfSet(v string) string {

@@ -22,6 +22,7 @@ import (
 	"github.com/rojoherrero/rivendell-forge-identity/internal/adapter/postgres"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/app"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/config"
+	"github.com/rojoherrero/rivendell-forge-identity/internal/observability"
 )
 
 func main() {
@@ -64,15 +65,45 @@ func main() {
 		defer logCloser.Close()
 	}
 
-	logger := slog.New(slog.NewJSONHandler(logOutput, &slog.HandlerOptions{Level: logLevel}))
-	slog.SetDefault(logger)
-	logger.Info("configuration loaded", "config", cfg)
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, cfg, logger); err != nil {
-		logger.Error("service terminated with error", "error", err)
+	shutdownTracer, err := observability.InitTracing(ctx, cfg.Observability)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init tracing: %v\n", err)
+		os.Exit(1)
+	}
+	otelLogHandler, shutdownLogger, err := observability.InitLogging(ctx, cfg.Observability, logLevel)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init OTLP logging: %v\n", err)
+		os.Exit(1)
+	}
+
+	localHandler := observability.NewTraceLogHandler(
+		slog.NewJSONHandler(logOutput, &slog.HandlerOptions{Level: logLevel}),
+	)
+	logger := slog.New(observability.NewMultiHandler(localHandler, otelLogHandler))
+	slog.SetDefault(logger)
+	logger.Info("configuration loaded", "config", cfg)
+
+	runErr := run(ctx, cfg, logger)
+	if runErr != nil {
+		logger.Error("service terminated with error", "error", runErr)
+	}
+
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout.Std())
+	defer cancelFlush()
+	if err := shutdownTracer(flushCtx); err != nil {
+		fmt.Fprintf(os.Stderr, "shutdown tracer provider: %v\n", err)
+	}
+	if err := shutdownLogger(flushCtx); err != nil {
+		fmt.Fprintf(os.Stderr, "shutdown logger provider: %v\n", err)
+	}
+
+	if runErr != nil {
+		if logCloser != nil {
+			_ = logCloser.Close()
+		}
 		os.Exit(1)
 	}
 }

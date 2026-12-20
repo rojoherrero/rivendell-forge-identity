@@ -78,13 +78,19 @@ func TestConfigRedactsSecretsInStringAndSlog(t *testing.T) {
 	if !strings.Contains(combined, "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] markers in output: %s", combined)
 	}
+	if !strings.Contains(combined, `"service_name":"rivendell-forge-identity"`) ||
+		!strings.Contains(combined, `"otlp_endpoint":"disabled"`) ||
+		!strings.Contains(combined, `"sampler":"parentbased_always_on"`) {
+		t.Fatalf("expected non-secret observability fields in startup log output: %s", buf.String())
+	}
 
-	// With optional secrets unset (ephemeral JWT key + no bootstrap steward)
+	// With explicit OTLP endpoint and optional secrets unset (ephemeral JWT key + no bootstrap steward)
 	emptyOptCfg, err := config.LoadWithOptions(config.Options{
 		DefaultPaths: []string{"/etc/forge/default.yaml"},
 		Getenv: mapEnv(map[string]string{
-			"DATABASE_PASSWORD":       "db-only-secret",
-			"ALLOW_EPHEMERAL_JWT_KEY": "true",
+			"DATABASE_PASSWORD":           "db-only-secret",
+			"ALLOW_EPHEMERAL_JWT_KEY":     "true",
+			"OTEL_EXPORTER_OTLP_ENDPOINT": "http://jaeger:4318",
 		}),
 		ReadFile: memFiles(files),
 	})
@@ -93,5 +99,8 @@ func TestConfigRedactsSecretsInStringAndSlog(t *testing.T) {
 	}
 	if strings.Contains(emptyOptCfg.String(), "db-only-secret") {
 		t.Fatalf("DB password leaked into String(): %s", emptyOptCfg.String())
+	}
+	if !strings.Contains(emptyOptCfg.String(), "http://jaeger:4318") {
+		t.Fatalf("expected OTLP endpoint in String(): %s", emptyOptCfg.String())
 	}
 }

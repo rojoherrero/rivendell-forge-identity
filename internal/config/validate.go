@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"strconv"
@@ -17,6 +18,15 @@ var validSSLModes = map[string]struct{}{
 	"require":     {},
 	"verify-ca":   {},
 	"verify-full": {},
+}
+
+var validOTelSamplers = map[string]struct{}{
+	"always_on":                {},
+	"always_off":               {},
+	"traceidratio":             {},
+	"parentbased_always_on":    {},
+	"parentbased_always_off":   {},
+	"parentbased_traceidratio": {},
 }
 
 func finalizeAndValidate(cfg *Config) error {
@@ -36,6 +46,9 @@ func finalizeAndValidate(cfg *Config) error {
 		return err
 	}
 	if _, err := cfg.Logging.SlogLevel(); err != nil {
+		return err
+	}
+	if err := validateObservability(cfg.Observability); err != nil {
 		return err
 	}
 	if err := validateBootstrap(cfg.Bootstrap); err != nil {
@@ -168,6 +181,28 @@ func validateAuth(a AuthConfig) error {
 	}
 	if strings.TrimSpace(a.JWTSigningPrivateKey) == "" && !a.AllowEphemeralJWTKey {
 		return errors.New("JWT signing key is required (set JWT_SIGNING_PRIVATE_KEY_FILE, JWT_SIGNING_PRIVATE_KEY, or opt in with ALLOW_EPHEMERAL_JWT_KEY=true)")
+	}
+	return nil
+}
+
+func validateObservability(o ObservabilityConfig) error {
+	if strings.TrimSpace(o.ServiceName) == "" {
+		return errors.New("observability.service_name is required")
+	}
+	if _, ok := validOTelSamplers[o.Sampler]; !ok {
+		return fmt.Errorf("invalid observability.sampler %q", o.Sampler)
+	}
+	if math.IsNaN(o.SamplerArg) || math.IsInf(o.SamplerArg, 0) || o.SamplerArg < 0.0 || o.SamplerArg > 1.0 {
+		return fmt.Errorf("observability.sampler_arg must be between 0.0 and 1.0, got %v", o.SamplerArg)
+	}
+	if ep := strings.TrimSpace(o.OTLPEndpoint); ep != "" {
+		parsed, err := url.Parse(ep)
+		if err != nil {
+			return fmt.Errorf("invalid observability.otlp_endpoint: %w", err)
+		}
+		if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return fmt.Errorf("observability.otlp_endpoint must be a valid http:// or https:// URL with host, got %q", ep)
+		}
 	}
 	return nil
 }

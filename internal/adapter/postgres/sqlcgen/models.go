@@ -38,6 +38,8 @@ type OutboxEvent struct {
 	Attempts      int32
 	LastError     pgtype.Text
 	NextAttemptAt time.Time
+	Traceparent   string
+	Tracestate    string
 }
 
 type RefreshToken struct {

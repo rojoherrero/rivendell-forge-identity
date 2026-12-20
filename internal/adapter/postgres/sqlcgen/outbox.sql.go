@@ -14,7 +14,7 @@ import (
 )
 
 const claimPendingOutboxEvents = `-- name: ClaimPendingOutboxEvents :many
-SELECT id, event_id, subject, correlation_id, payload, created_at, attempts
+SELECT id, event_id, subject, correlation_id, payload, traceparent, tracestate, created_at, attempts
 FROM outbox_events
 WHERE published_at IS NULL
   AND next_attempt_at <= $1
@@ -34,6 +34,8 @@ type ClaimPendingOutboxEventsRow struct {
 	Subject       string
 	CorrelationID string
 	Payload       []byte
+	Traceparent   string
+	Tracestate    string
 	CreatedAt     time.Time
 	Attempts      int32
 }
@@ -53,6 +55,8 @@ func (q *Queries) ClaimPendingOutboxEvents(ctx context.Context, arg ClaimPending
 			&i.Subject,
 			&i.CorrelationID,
 			&i.Payload,
+			&i.Traceparent,
+			&i.Tracestate,
 			&i.CreatedAt,
 			&i.Attempts,
 		); err != nil {
@@ -68,9 +72,9 @@ func (q *Queries) ClaimPendingOutboxEvents(ctx context.Context, arg ClaimPending
 
 const insertOutboxEvent = `-- name: InsertOutboxEvent :exec
 INSERT INTO outbox_events (
-    event_id, subject, correlation_id, payload, created_at, next_attempt_at
+    event_id, subject, correlation_id, payload, traceparent, tracestate, created_at, next_attempt_at
 ) VALUES (
-    $1, $2, $3, $4, $5, $5
+    $1, $2, $3, $4, $5, $6, $7, $7
 )
 `
 
@@ -79,6 +83,8 @@ type InsertOutboxEventParams struct {
 	Subject       string
 	CorrelationID string
 	Payload       []byte
+	Traceparent   string
+	Tracestate    string
 	CreatedAt     time.Time
 }
 
@@ -88,6 +94,8 @@ func (q *Queries) InsertOutboxEvent(ctx context.Context, arg InsertOutboxEventPa
 		arg.Subject,
 		arg.CorrelationID,
 		arg.Payload,
+		arg.Traceparent,
+		arg.Tracestate,
 		arg.CreatedAt,
 	)
 	return err

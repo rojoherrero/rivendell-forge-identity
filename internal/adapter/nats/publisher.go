@@ -9,6 +9,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/rojoherrero/rivendell-forge-identity/internal/domain"
+	"github.com/rojoherrero/rivendell-forge-identity/internal/observability"
 )
 
 type jetStreamMsgPublisher interface {
@@ -78,6 +79,9 @@ func (p *Publisher) PublishRaw(ctx context.Context, subject string, eventID uuid
 	if correlationID != "" {
 		natsMsg.Header.Set("X-Correlation-Id", correlationID)
 	}
+	observability.InjectTraceHeaders(ctx, func(key, value string) {
+		natsMsg.Header.Set(key, value)
+	})
 
 	if _, err := p.js.PublishMsg(ctx, natsMsg); err != nil {
 		return fmt.Errorf("publish jetstream %s: %w", subject, err)

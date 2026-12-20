@@ -1,7 +1,9 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -10,6 +12,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rojoherrero/rivendell-forge-identity/internal/observability"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type fakeOutboxRow struct {
@@ -80,14 +89,19 @@ func (s *fakeOutboxStore) WithPendingBatch(
 }
 
 type fakeRawPublisher struct {
-	mu         sync.Mutex
-	failEvents map[uuid.UUID]error
-	published  []uuid.UUID
+	mu           sync.Mutex
+	failEvents   map[uuid.UUID]error
+	published    []uuid.UUID
+	publishedCtx map[uuid.UUID]trace.SpanContext
 }
 
-func (p *fakeRawPublisher) PublishRaw(_ context.Context, _ string, eventID uuid.UUID, _ string, _ []byte) error {
+func (p *fakeRawPublisher) PublishRaw(ctx context.Context, _ string, eventID uuid.UUID, _ string, _ []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.publishedCtx == nil {
+		p.publishedCtx = make(map[uuid.UUID]trace.SpanContext)
+	}
+	p.publishedCtx[eventID] = trace.SpanContextFromContext(ctx)
 	if err, ok := p.failEvents[eventID]; ok {
 		return err
 	}
@@ -304,5 +318,117 @@ func TestOutboxRelay_RunNotifyTickerAndErrorPaths(t *testing.T) {
 		custom.publishTimeout != 3*time.Second || custom.baseBackoff != 2*time.Second ||
 		custom.maxBackoff != 45*time.Second {
 		t.Fatalf("unexpected custom relay options: %+v", custom)
+	}
+}
+
+func TestOutboxRelayCreatesProducerSpanChildOfCapturedContext(t *testing.T) {
+	prevTP := otel.GetTracerProvider()
+	prevProp := otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetTextMapPropagator(prevProp)
+	})
+
+	sr := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(sr))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+
+	now := time.Date(2026, 12, 19, 18, 0, 0, 0, time.UTC)
+	evOK := uuid.New()
+	evFail := uuid.New()
+	parentTraceID := "4bf92f3577b34da6a3ce929d0e0e4736"
+	parentSpanID := "00f067aa0ba902b7"
+	parentTP := "00-" + parentTraceID + "-" + parentSpanID + "-01"
+
+	store := &fakeOutboxStore{
+		rows: []*fakeOutboxRow{
+			{
+				rec: outboxRecord{
+					ID:            1,
+					EventID:       evOK,
+					Subject:       "forge.identity.v1.created",
+					CorrelationID: "corr-ok",
+					Payload:       []byte("ok"),
+					Traceparent:   parentTP,
+					Tracestate:    "forge=identity",
+				},
+				nextAttemptAt: now,
+			},
+			{
+				rec: outboxRecord{
+					ID:            2,
+					EventID:       evFail,
+					Subject:       "forge.identity.v1.deactivated",
+					CorrelationID: "corr-fail",
+					Payload:       []byte("fail"),
+					Traceparent:   parentTP,
+				},
+				nextAttemptAt: now,
+			},
+		},
+	}
+
+	pub := &fakeRawPublisher{
+		failEvents: map[uuid.UUID]error{
+			evFail: errors.New("nats down"),
+		},
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(observability.NewTraceLogHandler(slog.NewJSONHandler(&logBuf, nil)))
+	relay := newOutboxRelayWithStore(store, pub, logger)
+	relay.now = func() time.Time { return now }
+
+	n, err := relay.ProcessBatch(context.Background())
+	if err != nil || n != 2 {
+		t.Fatalf("ProcessBatch: n=%d err=%v", n, err)
+	}
+
+	ended := sr.Ended()
+	if len(ended) != 2 {
+		t.Fatalf("expected 2 producer spans, got %d", len(ended))
+	}
+
+	// Verify 1st span (success)
+	sp1 := ended[0]
+	if sp1.Name() != "forge.identity.v1.created publish" || sp1.SpanKind() != trace.SpanKindProducer {
+		t.Fatalf("unexpected span 1 name/kind: %q / %v", sp1.Name(), sp1.SpanKind())
+	}
+	if sp1.SpanContext().TraceID().String() != parentTraceID || sp1.Parent().SpanID().String() != parentSpanID {
+		t.Fatalf("span 1 not child-of parent: trace=%s parent=%s", sp1.SpanContext().TraceID(), sp1.Parent().SpanID())
+	}
+	if pub.publishedCtx[evOK].SpanID() != sp1.SpanContext().SpanID() {
+		t.Fatalf("publisher did not receive producer span ctx: got %v want %v", pub.publishedCtx[evOK], sp1.SpanContext())
+	}
+	attrs1 := make(map[string]any, len(sp1.Attributes()))
+	for _, a := range sp1.Attributes() {
+		attrs1[string(a.Key)] = a.Value.AsInterface()
+	}
+	if attrs1["messaging.system"] != "nats" ||
+		attrs1["messaging.destination.name"] != "forge.identity.v1.created" ||
+		attrs1["messaging.message.id"] != evOK.String() ||
+		attrs1["forge.correlation_id"] != "corr-ok" {
+		t.Fatalf("unexpected producer span attributes: %+v", attrs1)
+	}
+	if sp1.Status().Code == codes.Error {
+		t.Fatalf("expected non-error status on span 1, got %+v", sp1.Status())
+	}
+
+	// Verify 2nd span (error) + correlated warn log
+	sp2 := ended[1]
+	if sp2.Status().Code != codes.Error {
+		t.Fatalf("expected codes.Error on failed publish span, got %+v", sp2.Status())
+	}
+	var warnLog map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &warnLog); err != nil {
+		t.Fatalf("unmarshal warn log: %v", err)
+	}
+	if warnLog["trace_id"] != parentTraceID || warnLog["span_id"] != sp2.SpanContext().SpanID().String() {
+		t.Fatalf("expected warn log to carry producer trace_id/span_id, got %+v", warnLog)
 	}
 }

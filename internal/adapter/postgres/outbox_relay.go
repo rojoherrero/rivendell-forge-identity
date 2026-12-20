@@ -8,6 +8,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/rojoherrero/rivendell-forge-identity/internal/observability"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // RawEventPublisher publishes pre-encoded Protobuf payloads to NATS JetStream.
@@ -114,7 +119,7 @@ func (r *OutboxRelay) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			r.logger.Info("outbox relay stopped")
+			r.logger.InfoContext(ctx, "outbox relay stopped")
 			return
 		case <-r.notifyCh:
 			r.drain(ctx)
@@ -129,7 +134,7 @@ func (r *OutboxRelay) drain(ctx context.Context) {
 		processed, err := r.ProcessBatch(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
-				r.logger.Error("outbox relay batch error", "error", err)
+				r.logger.ErrorContext(ctx, "outbox relay batch error", "error", err)
 			}
 			return
 		}
@@ -150,21 +155,10 @@ func (r *OutboxRelay) ProcessBatch(ctx context.Context) (int, error) {
 		claimed = len(records)
 
 		for _, rec := range records {
-			pubCtx, cancel := context.WithTimeout(ctx, r.publishTimeout)
-			pubErr := r.publisher.PublishRaw(pubCtx, rec.Subject, rec.EventID, rec.CorrelationID, rec.Payload)
-			cancel()
-
+			pubErr := r.publishRecord(ctx, rec)
 			if pubErr != nil {
 				backoff := backoffDuration(rec.Attempts, r.baseBackoff, r.maxBackoff)
 				nextAttempt := r.now().Add(backoff)
-				r.logger.Warn("failed to publish outbox event; scheduled retry",
-					"outbox_id", rec.ID,
-					"event_id", rec.EventID,
-					"subject", rec.Subject,
-					"attempts", rec.Attempts+1,
-					"next_attempt_at", nextAttempt,
-					"error", pubErr,
-				)
 				if err := batch.MarkFailed(ctx, rec.ID, pubErr.Error(), nextAttempt); err != nil {
 					return fmt.Errorf("mark outbox event %d failed: %w", rec.ID, err)
 				}
@@ -178,6 +172,46 @@ func (r *OutboxRelay) ProcessBatch(ctx context.Context) (int, error) {
 		return nil
 	})
 	return claimed, err
+}
+
+func (r *OutboxRelay) publishRecord(ctx context.Context, rec outboxRecord) error {
+	parentCtx := observability.ExtractTraceContext(ctx, rec.Traceparent, rec.Tracestate)
+	pubCtx, cancel := context.WithTimeout(parentCtx, r.publishTimeout)
+	defer cancel()
+
+	attrs := []attribute.KeyValue{
+		attribute.String("messaging.system", "nats"),
+		attribute.String("messaging.destination.name", rec.Subject),
+		attribute.String("messaging.message.id", rec.EventID.String()),
+	}
+	if rec.CorrelationID != "" {
+		attrs = append(attrs, attribute.String("forge.correlation_id", rec.CorrelationID))
+	}
+
+	pubCtx, span := otel.Tracer(observability.TracerName).Start(
+		pubCtx,
+		rec.Subject+" publish",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(attrs...),
+	)
+	defer span.End()
+
+	pubErr := r.publisher.PublishRaw(pubCtx, rec.Subject, rec.EventID, rec.CorrelationID, rec.Payload)
+	if pubErr != nil {
+		span.RecordError(pubErr)
+		span.SetStatus(codes.Error, pubErr.Error())
+		backoff := backoffDuration(rec.Attempts, r.baseBackoff, r.maxBackoff)
+		nextAttempt := r.now().Add(backoff)
+		r.logger.WarnContext(pubCtx, "failed to publish outbox event; scheduled retry",
+			"outbox_id", rec.ID,
+			"event_id", rec.EventID,
+			"subject", rec.Subject,
+			"attempts", rec.Attempts+1,
+			"next_attempt_at", nextAttempt,
+			"error", pubErr,
+		)
+	}
+	return pubErr
 }
 
 func backoffDuration(attempts int32, base, max time.Duration) time.Duration {

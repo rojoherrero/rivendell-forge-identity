@@ -53,25 +53,30 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
-func (s *Server) withRequestLogging(next http.Handler) http.Handler {
+func (s *Server) withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
 		reqID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
 		if reqID == "" {
 			reqID = uuid.NewString()
 		}
 		w.Header().Set("X-Request-Id", reqID)
 		ctx := app.WithCorrelationID(r.Context(), reqID)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
 
+func (s *Server) withRequestLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(rec, r.WithContext(ctx))
+		next.ServeHTTP(rec, r)
 
-		s.logger.InfoContext(ctx, "http request",
+		s.logger.InfoContext(r.Context(), "http request",
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rec.status,
 			"duration_ms", time.Since(start).Milliseconds(),
-			"request_id", reqID,
+			"request_id", app.CorrelationIDFromContext(r.Context()),
 		)
 	})
 }

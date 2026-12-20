@@ -71,7 +71,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /v1/identities/{identity_id}/roles", s.requireAuth(http.HandlerFunc(s.handleUpdateRoles)))
 	mux.Handle("POST /v1/identities/{identity_id}/deactivate", s.requireAuth(http.HandlerFunc(s.handleDeactivateIdentity)))
 
-	return s.withRequestLogging(s.withRecovery(mux))
+	return s.withRequestID(s.withTracing(s.withRequestLogging(s.withRecovery(mux))))
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
