@@ -1,5 +1,7 @@
 # `rivendell-forge-identity` (Go — Slice 1)
 
+![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white) ![Coverage](https://img.shields.io/badge/coverage-83.7%25-brightgreen) ![Interface](https://img.shields.io/badge/interface-REST%20%C2%B7%20NATS%20%C2%B7%20OTel-6E56CF) ![License](https://img.shields.io/badge/license-MIT-blue)
+
 Authentication, Ed25519 JWT/JWKS issuance, revocable refresh tokens, RBAC role management, and identity lifecycle events for **The Forge of Rivendell**.
 
 - **Specification:** [Spec 001](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/specs/001-identity-service.md)
