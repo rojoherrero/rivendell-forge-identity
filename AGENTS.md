@@ -1,5 +1,7 @@
 # `rivendell-forge-identity` Agent Guidelines
 
+> **Status: On Hold (Maintenance-Only — Bug & Security Fixes Only)** — Per [`../rivendell-forge-docs/docs/adr/0015-consolidate-backend-to-go-and-rust.md`](../rivendell-forge-docs/docs/adr/0015-consolidate-backend-to-go-and-rust.md), this Go implementation is on hold pending a full **Rust** rewrite in **Slice 13** (`../rivendell-forge-docs/dev/roadmap.md`). Limit changes here to bug/security fixes only — do **not** add new features (such as `POST /v1/auth/register`, scheduled for Slice 15 after the Rust rewrite) or non-essential refactors.
+
 Follow the shared engineering playbook and accepted ADRs in `../rivendell-forge-docs/`:
 - Playbook: `../rivendell-forge-docs/AGENTS.md`
 - Slice Spec: `../rivendell-forge-docs/specs/001-identity-service.md`
