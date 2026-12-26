@@ -1,5 +1,6 @@
 PROTO_SRC := ../rivendell-forge-docs/proto
 BADGE_SCRIPT := ../rivendell-forge-docs/scripts/update-coverage-badge.sh
+GO_COVER_HTML := ../rivendell-forge-docs/scripts/go-cover-html
 TEST_INFRA := ../rivendell-forge-docs/infra/run-with-test-infra.sh
 TEST_DATABASE_URL ?= postgres://identity_user:identity_dev_pass@127.0.0.1:5433/rivendell_forge?sslmode=disable
 TEST_NATS_URL ?= nats://127.0.0.1:4223
@@ -34,7 +35,7 @@ coverage:
 	@awk 'NR == 1 || ($$0 !~ /\/sqlcgen\// && $$0 !~ /\/internal\/gen\//)' coverage/raw.out > coverage/coverage.out
 	@rm -f coverage/raw.out
 	@go tool cover -func=coverage/coverage.out
-	@go tool cover -html=coverage/coverage.out -o coverage/index.html
+	@test -d $(GO_COVER_HTML) && go -C $(GO_COVER_HTML) run . -in "$(CURDIR)/coverage/coverage.out" -out "$(CURDIR)/coverage" -root "$(CURDIR)" || go tool cover -html=coverage/coverage.out -o coverage/index.html
 	@test -x $(BADGE_SCRIPT) && $(BADGE_SCRIPT) README.md --from-go coverage/coverage.out || true
 	@echo ""
 	@echo "Coverage reports written to coverage/index.html and coverage/coverage.out"

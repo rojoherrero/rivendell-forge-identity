@@ -187,6 +187,42 @@ func TestEd25519TokenIssuerVerificationRefreshAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected ErrUnauthorized for invalid role claim, got %v", err)
 	}
 
+	// Validly signed token missing exp must be rejected without panic
+	noExpTok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+		"iss":   crypto.TokenIssuerName,
+		"aud":   []string{crypto.TokenAudienceName},
+		"sub":   uuid.NewString(),
+		"email": "elrond@rivendell.elf",
+		"roles": []string{"steward"},
+		"iat":   now.Unix(),
+	})
+	noExpTok.Header["kid"] = "rivendell-key-1"
+	noExpSigned, err := noExpTok.SignedString(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := issuer.VerifyAccessToken(noExpSigned); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for token missing exp, got %v", err)
+	}
+
+	// Validly signed token missing iat (with valid exp) must not panic and is rejected
+	noIatTok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+		"iss":   crypto.TokenIssuerName,
+		"aud":   []string{crypto.TokenAudienceName},
+		"sub":   uuid.NewString(),
+		"email": "elrond@rivendell.elf",
+		"roles": []string{"steward"},
+		"exp":   now.Add(time.Hour).Unix(),
+	})
+	noIatTok.Header["kid"] = "rivendell-key-1"
+	noIatSigned, err := noIatTok.SignedString(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := issuer.VerifyAccessToken(noIatSigned); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for token missing iat, got %v", err)
+	}
+
 	// HS256 token rejected (wrong alg)
 	hsTok, _ := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"iss": crypto.TokenIssuerName, "aud": []string{crypto.TokenAudienceName}, "exp": now.Add(time.Hour).Unix(),

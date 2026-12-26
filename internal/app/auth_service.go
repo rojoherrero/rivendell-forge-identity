@@ -11,14 +11,21 @@ import (
 	"github.com/rojoherrero/rivendell-forge-identity/internal/domain"
 )
 
+const (
+	dummyTimingGuardPassword = "rivendell-forge-dummy-timing-guard"
+	// fallbackDummyPasswordHash matches Argon2idHasher defaults (v=19, m=65536, t=3, p=4, 16-byte salt, 32-byte key).
+	fallbackDummyPasswordHash = "$argon2id$v=19$m=65536,t=3,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+)
+
 type AuthService struct {
-	uow        UnitOfWork
-	identities IdentityRepository
-	tokens     RefreshTokenRepository
-	hasher     PasswordHasher
-	issuer     TokenIssuer
-	clock      Clock
-	refreshTTL time.Duration
+	uow               UnitOfWork
+	identities        IdentityRepository
+	tokens            RefreshTokenRepository
+	hasher            PasswordHasher
+	issuer            TokenIssuer
+	clock             Clock
+	refreshTTL        time.Duration
+	dummyPasswordHash string
 }
 
 func NewAuthService(
@@ -36,14 +43,21 @@ func NewAuthService(
 	if refreshTTL <= 0 {
 		refreshTTL = 7 * 24 * time.Hour
 	}
+	dummyHash := fallbackDummyPasswordHash
+	if hasher != nil {
+		if h, err := hasher.Hash(dummyTimingGuardPassword); err == nil && h != "" {
+			dummyHash = h
+		}
+	}
 	return &AuthService{
-		uow:        uow,
-		identities: identities,
-		tokens:     tokens,
-		hasher:     hasher,
-		issuer:     issuer,
-		clock:      clock,
-		refreshTTL: refreshTTL,
+		uow:               uow,
+		identities:        identities,
+		tokens:            tokens,
+		hasher:            hasher,
+		issuer:            issuer,
+		clock:             clock,
+		refreshTTL:        refreshTTL,
+		dummyPasswordHash: dummyHash,
 	}
 }
 
@@ -67,6 +81,9 @@ func (s *AuthService) Login(ctx context.Context, rawEmail, password string) (dom
 	identity, err := s.identities.GetByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
+			if s.hasher != nil {
+				_, _ = s.hasher.Verify(password, s.dummyPasswordHash)
+			}
 			return domain.TokenPair{}, domain.ErrUnauthorized
 		}
 		return domain.TokenPair{}, fmt.Errorf("lookup identity by email: %w", err)

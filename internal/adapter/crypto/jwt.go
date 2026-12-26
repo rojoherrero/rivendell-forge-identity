@@ -179,6 +179,7 @@ func (i *Ed25519TokenIssuer) VerifyAccessToken(tokenString string) (domain.Claim
 		},
 		jwt.WithIssuer(i.issuer),
 		jwt.WithAudience(i.audience),
+		jwt.WithExpirationRequired(),
 		jwt.WithValidMethods([]string{jwt.SigningMethodEdDSA.Alg()}),
 	)
 	if err != nil || !token.Valid {
@@ -191,6 +192,9 @@ func (i *Ed25519TokenIssuer) VerifyAccessToken(tokenString string) (domain.Claim
 	}
 	roles, err := domain.NormalizeRoles(parsedClaims.Roles)
 	if err != nil {
+		return domain.Claims{}, domain.ErrUnauthorized
+	}
+	if parsedClaims.ExpiresAt == nil || parsedClaims.IssuedAt == nil {
 		return domain.Claims{}, domain.ErrUnauthorized
 	}
 

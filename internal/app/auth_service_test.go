@@ -3,6 +3,7 @@ package app_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,6 +48,81 @@ func TestLoginValidationAndFailurePaths(t *testing.T) {
 	}
 	if _, err := h.auth.Login(ctx, "elrond@rivendell.elf", "wrong-password-123"); !errors.Is(err, domain.ErrUnauthorized) {
 		t.Fatalf("expected unauthorized for wrong password, got %v", err)
+	}
+}
+
+type recordingHasher struct {
+	hashErr      error
+	hashedInputs []string
+	verifyCalls  []struct {
+		password string
+		hash     string
+	}
+}
+
+func (r *recordingHasher) Hash(pw string) (string, error) {
+	r.hashedInputs = append(r.hashedInputs, pw)
+	if r.hashErr != nil {
+		return "", r.hashErr
+	}
+	return "dummy-hash:" + pw, nil
+}
+
+func (r *recordingHasher) Verify(pw, hash string) (bool, error) {
+	r.verifyCalls = append(r.verifyCalls, struct {
+		password string
+		hash     string
+	}{password: pw, hash: hash})
+	return hash == "dummy-hash:"+pw, nil
+}
+
+func TestLoginUnknownEmailRunsDummyPasswordVerify(t *testing.T) {
+	store := newMemStore()
+	uow := uowAdapter{s: store}
+	spy := &recordingHasher{}
+	svc := app.NewAuthService(
+		uow,
+		memIdentityRepoFixed{u: uow, s: store},
+		memTokenRepoFixed{u: uow, s: store},
+		spy,
+		&fakeIssuer{},
+		&fakeClock{now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)},
+		7*24*time.Hour,
+	)
+
+	if len(spy.hashedInputs) != 1 {
+		t.Fatalf("expected NewAuthService to precompute 1 dummy hash, got %d", len(spy.hashedInputs))
+	}
+	expectedDummyHash := "dummy-hash:" + spy.hashedInputs[0]
+
+	// Even if the presented password matches the dummy input, unknown email must fail unauthorized.
+	_, err := svc.Login(context.Background(), "missing@rivendell.elf", spy.hashedInputs[0])
+	if !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for unknown email, got %v", err)
+	}
+	if len(spy.verifyCalls) != 1 {
+		t.Fatalf("expected 1 Verify call on unknown email, got %d", len(spy.verifyCalls))
+	}
+	if spy.verifyCalls[0].password != spy.hashedInputs[0] || spy.verifyCalls[0].hash != expectedDummyHash {
+		t.Fatalf("unexpected Verify call: %+v", spy.verifyCalls[0])
+	}
+
+	// Fallback static Argon2id hash when Hash fails at construction time.
+	failingSpy := &recordingHasher{hashErr: errors.New("rng error")}
+	fallbackSvc := app.NewAuthService(
+		uow,
+		memIdentityRepoFixed{u: uow, s: store},
+		memTokenRepoFixed{u: uow, s: store},
+		failingSpy,
+		&fakeIssuer{},
+		&fakeClock{now: time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)},
+		7*24*time.Hour,
+	)
+	if _, err := fallbackSvc.Login(context.Background(), "missing@rivendell.elf", "any-password"); !errors.Is(err, domain.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for unknown email with fallback hash, got %v", err)
+	}
+	if len(failingSpy.verifyCalls) != 1 || !strings.HasPrefix(failingSpy.verifyCalls[0].hash, "$argon2id$v=19$m=65536,t=3,p=4$") {
+		t.Fatalf("expected fallback Argon2id hash in Verify call, got %+v", failingSpy.verifyCalls)
 	}
 }
 

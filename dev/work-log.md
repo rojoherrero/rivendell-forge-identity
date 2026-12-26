@@ -89,3 +89,19 @@ Chronological record of completed slices, refactors, verification results, and m
 - **Max modified/new non-test file:** **246 LOC** (≤ 350 LOC; zero OTel imports in `internal/domain/` or `internal/app/`).
 - **Integration (Vault-free & LGTM-free):** `make test-integration` (`go test -race -count=1 -tags=integration ./...`) all packages green against ephemeral `infra/compose.test.yml`.
 - **Full-stack E2E (`infra/up.sh --observability` & default no-op):** Verified unified Tempo trace (`rivendell-forge-gateway` → `rivendell-forge-identity` HTTP + Outbox `PRODUCER` → `rivendell-forge-smiths`), correlated Loki OTLP logs, matching `trace_id`/`span_id` in `infra/logs/identity-2026-12-20.log`, `lgtm_data` restart persistence, and zero OTLP errors in default no-op mode.
+
+
+---
+
+## 2026-12-26 — Slice 10 Wave 2: Surgical Security Patch & Readable Go HTML Coverage
+
+### Summary of Changes
+- **Login Timing Side-Channel Guard (`internal/app/auth_service.go`):** Precomputed `dummyPasswordHash` once in `NewAuthService` (with static Argon2id fallback) and executed `hasher.Verify(password, s.dummyPasswordHash)` on `domain.ErrNotFound` in `Login` to equalize response timing between existing and unknown emails (+ unit test `TestLoginUnknownEmailRunsDummyPasswordVerify`).
+- **JWT Expiration & Nil-Claim Guards (`internal/adapter/crypto/jwt.go`):** Added `jwt.WithExpirationRequired()` to `Ed25519TokenIssuer.VerifyAccessToken` and nil-guarded `parsedClaims.ExpiresAt` / `parsedClaims.IssuedAt` before dereferencing `.Time` (+ unit tests for missing `exp` and missing `iat`).
+- **Coverage Tooling (`Makefile`):** Wired shared `../rivendell-forge-docs/scripts/go-cover-html` into `make coverage` (generating `coverage/index.html` summary + per-file source pages while preserving `coverage/coverage.out` and `update-coverage-badge.sh`).
+
+### Verification & Metrics
+- **Vet & Unit Tests:** `make vet` clean; `make test` (`-race`) all packages green.
+- **Coverage (`make coverage`):** **83.7%** whole-repo statements (`1282/1531`, on-hold service — no coverage target bump pending Slice 13 Rust rewrite).
+- **Integration (`make test-integration`):** PASS against ephemeral `infra/compose.test.yml` (`internal/integration` `1.423s`).
+- **OCI Image (`make build-image`):** `localhost/rivendell-forge-identity:local` built cleanly.
