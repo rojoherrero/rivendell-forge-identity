@@ -8,7 +8,7 @@ Authentication, Ed25519 JWT/JWKS issuance, revocable refresh tokens, RBAC role m
 - **OpenAPI Contract:** [identity-v1.yaml](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/openapi/identity-v1.yaml)
 - **Bruno Collection:** [bruno/identity-v1](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/bruno/README.md)
 - **Protobuf Events:** [events.proto](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/proto/forge/identity/v1/events.proto)
-- **Architecture:** Pragmatic Hexagonal Architecture + `UnitOfWork` ([ADR 0005](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0005-service-internal-architecture.md), [ADR 0006](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0006-go-service-stack-and-testing.md))
+- **Architecture:** Pragmatic Hexagonal Architecture + `UnitOfWork` ([ADR 0005](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0005-service-internal-architecture.md), [ADR 0006](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0006-go-service-stack-and-testing.md))
 
 ## Microservice Flow
 
@@ -42,7 +42,7 @@ flowchart LR
    ```bash
    podman-compose -f ../rivendell-forge-docs/infra/compose.yml up -d postgres nats
    ```
-2. Run the service natively (defaults load from `config/default.yaml`; secrets are supplied via env vars or `*_FILE` per [ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0011-config-and-secrets-vault.md)):
+2. Run the service natively (defaults load from `config/default.yaml`; secrets are supplied via env vars or `*_FILE` per [ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0011-config-and-secrets-vault.md)):
    ```bash
    DATABASE_PASSWORD=<identity_db_password> \
    ALLOW_EPHEMERAL_JWT_KEY=true \
