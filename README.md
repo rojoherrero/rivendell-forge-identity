@@ -38,18 +38,15 @@ flowchart LR
 
 ## Local Development
 
-1. Start shared Postgres + NATS JetStream from `rivendell-forge-docs/infra/`:
+1. Start local backing infrastructure (Postgres `:5432` + NATS JetStream `:4222`) and generate persistent local secrets in `../rivendell-forge-docs/infra/.local-secrets/`:
    ```bash
-   podman-compose -f ../rivendell-forge-docs/infra/compose.yml up -d postgres nats
+   ../rivendell-forge-docs/infra/up.sh --deps-only
    ```
-2. Run the service natively (defaults load from `config/default.yaml`; secrets are supplied via env vars or `*_FILE` per [ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0011-config-and-secrets-vault.md)):
+2. Run the service natively against local Postgres & NATS (loads `config/default.yaml` and wires local credentials + `infra/.local-secrets/jwt_signing_private_key` per [ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0011-config-and-secrets-vault.md)):
    ```bash
-   DATABASE_PASSWORD=<identity_db_password> \
-   ALLOW_EPHEMERAL_JWT_KEY=true \
-   BOOTSTRAP_STEWARD_EMAIL=elrond@rivendell.elf \
-   BOOTSTRAP_STEWARD_PASSWORD=mithril-steward-secret \
-   go run ./cmd/identity
+   make run-local
    ```
+   Defaults can be overridden via Make variables (`LOCAL_DATABASE_PASSWORD`, `LOCAL_BOOTSTRAP_STEWARD_EMAIL`, `LOCAL_BOOTSTRAP_STEWARD_PASSWORD`, `LOCAL_SECRETS_DIR`, `LOCAL_JWT_SIGNING_PRIVATE_KEY_FILE`) or by invoking `go run ./cmd/identity` directly with env vars / `*_FILE`.
 3. Run checks and tests:
    ```bash
    make vet               # Go static analysis (go vet)
