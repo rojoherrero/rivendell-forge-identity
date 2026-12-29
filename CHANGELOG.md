@@ -4,6 +4,18 @@ Reverse-chronological record of completed slices, refactors, verification result
 
 ---
 
+## 2026-12-29 — Slice 21 Wave 3: Local Native Runner (`make run-local`)
+
+### Summary of Changes
+- **Local Native Target (`Makefile`):** Added `run-local` to `.PHONY` with overridable `LOCAL_SECRETS_DIR`, `LOCAL_DATABASE_PASSWORD`, `LOCAL_BOOTSTRAP_STEWARD_EMAIL`, `LOCAL_BOOTSTRAP_STEWARD_PASSWORD`, and `LOCAL_JWT_SIGNING_PRIVATE_KEY_FILE` defaults, a fail-fast check for a missing/empty JWT signing key file pointing to `../rivendell-forge-docs/infra/up.sh --deps-only`, and `go run ./cmd/identity` wired against `config/default.yaml` (local Postgres `:5432`, NATS `:4222`).
+- **Documentation (`README.md`):** Updated Local Development instructions for the `../rivendell-forge-docs/infra/up.sh --deps-only` + `make run-local` workflow.
+
+### Verification & Metrics
+- **Make dry-run (`make -n run-local`):** Verified target expansion and env var wiring.
+- **Vet & Unit Tests:** `make vet` clean; `make test` (`-race`) all packages green.
+
+---
+
 ## 2026-12-26 — Slice 10 Wave 2: Surgical Security Patch & Readable Go HTML Coverage
 
 ### Summary of Changes
